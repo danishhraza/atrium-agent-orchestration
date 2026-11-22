@@ -3,7 +3,11 @@
 These guard invariants that must never depend on model behaviour: knowledge-box isolation, task
 lifecycle, handoff limits, auth, key handling. Model *quality* is measured separately in evals/.
 """
+import asyncio
 import random
+
+import httpx
+import re
 from pathlib import Path
 
 import pytest
@@ -11,7 +15,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlmodel import select
 
-from app import llm, rag, router, security
+from app import engine, llm, rag, router, security
 from app.config import settings
 from app.db import Agent, Message, Room, RunLog, Task, User, create_room, ensure_user, orchestrator, session
 from app.main import app
@@ -94,16 +98,18 @@ async def test_lead_delegates_to_its_own_reports():
 
 async def test_handoff_moves_the_task_to_a_new_owner(monkeypatch):
     t = await team("u-handoff")
+    default = fake_llm.respond
 
-    async def scripted(key, model, messages, tools=None, name="llm"):
+    def scripted(messages, tool_names):
         if "You are Quinn" in messages[0]["content"] and messages[-1]["role"] == "user":
             return fake_llm.call("handoff_task", agent="Eli", notes="This is an East prospect question.")
-        return await fake_llm.complete(key, model, messages, tools, name)
+        return default(messages, tool_names)
 
-    monkeypatch.setattr(llm, "complete", scripted)
-    task = Task(user_id="u-handoff", room_id=t["Quinn"].room_id, title="Who is the contact at Harbor Logistics?", assignee_id=t["Quinn"].id)
+    monkeypatch.setattr(fake_llm, "respond", scripted)
+    task = Task(user_id="u-handoff", room_id=t["Quinn"].room_id, title="Who is the contact at Harbor Logistics?",
+                assignee_id=t["Quinn"].id)
     runtime.save_task(task)
-    await runtime.execute(task.id)
+    await runtime.drive(task.id, {"root": task.id, "status": {task.id: "pending"}})
     await runtime.idle()
 
     done = tasks_of("u-handoff")[0]
@@ -132,34 +138,192 @@ async def test_finished_tasks_are_judged_and_scored():
     assert scores == {"chat": None, "task": 0.9, "synthesize": 0.9}
 
 
-async def test_retry_resumes_only_the_failed_subtask(monkeypatch):
+async def test_failure_pauses_the_mission_and_retry_continues_it(monkeypatch):
     t = await team("u-retry")
     broken = {"on": True}
-    eli_runs = []
+    default = fake_llm.respond
 
-    async def flaky(key, model, messages, tools=None, name="llm"):
-        if "You are Eli" in messages[0]["content"]:
-            eli_runs.append(1)
-            if broken["on"]:
-                raise RuntimeError("OpenrouterException 402: would exceed your available credits")
-        return await fake_llm.complete(key, model, messages, tools, name)
+    def flaky(messages, tool_names):
+        if "You are Eli" in messages[0]["content"] and broken["on"]:
+            raise RuntimeError("402: would exceed your available credits")
+        return default(messages, tool_names)
 
-    monkeypatch.setattr(llm, "complete", flaky)
+    monkeypatch.setattr(fake_llm, "respond", flaky)
     await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
     await runtime.idle()
     mission, sub = sorted(tasks_of("u-retry"), key=lambda x: x.parent_id is not None)
     assert sub.status == "failed" and "enough credit" in sub.result
+    assert mission.status == "paused" and mission.result.startswith("Paused")
+    with session() as s:
+        report = s.exec(select(Message).where(Message.task_id == mission.id, Message.kind == "report")).one()
+    assert "Retry" in report.content and "enough credit" in report.content
 
     broken["on"] = False
+    # An in-process client on this test's event loop, so the retry it starts keeps running afterwards.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.post(f"/api/tasks/{mission.id}/retry", headers={"X-User": "u-retry"})
+        assert resp.json() == {"restarted": 1}
+        await runtime.idle()
     c = TestClient(app)
-    assert c.post(f"/api/tasks/{mission.id}/retry", headers={"X-User": "u-retry"}).json() == {"restarted": 1}
-    await runtime.idle()
 
     mission, sub = sorted(tasks_of("u-retry"), key=lambda x: x.parent_id is not None)
     assert (mission.status, sub.status) == ("done", "done")
     assert "Northwind" in sub.result and "Northwind" in mission.result  # the report was rewritten from the new result
     assert len(tasks_of("u-retry")) == 2                                 # same tasks resumed, nothing re-delegated
     assert c.post(f"/api/tasks/{sub.id}/retry", headers={"X-User": "u-retry"}).status_code == 422
+
+
+# ------------------------------ the LangGraph engine ------------------------------
+
+def _model_calls(agent_name: str) -> int:
+    return sum(1 for system, _ in fake_llm.FakeChat.calls if re.match(rf"You are {agent_name}[,.]", system))
+
+
+async def test_resume_continues_inside_a_task_without_redoing_finished_steps(monkeypatch):
+    """Eli searches the knowledge box (step 1), then fails writing the answer (step 2).
+    On retry, Eli continues at step 2: the search is not run again."""
+    t = await team("u-midrun")
+    searches = []
+    real_search = rag.search
+
+    async def counting_search(*args, **kwargs):
+        searches.append(1)
+        return await real_search(*args, **kwargs)
+
+    monkeypatch.setattr(rag, "search", counting_search)
+    broken = {"on": True}
+    default = fake_llm.respond
+
+    def fail_on_second_step(messages, tool_names):
+        tool_results = any(m["role"] == "tool" for m in messages)
+        if "You are Eli" in messages[0]["content"] and tool_results and broken["on"]:
+            raise RuntimeError("model provider error")  # not transient: the mission pauses
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", fail_on_second_step)
+    await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
+    await runtime.idle()
+    mission = next(x for x in tasks_of("u-midrun") if x.parent_id is None)
+    assert mission.status == "paused"
+    assert (len(searches), _model_calls("Eli")) == (1, 1)  # step 1 ran; step 2 raised before being recorded
+
+    broken["on"] = False
+    runtime.retry(mission)
+    await runtime.idle()
+    mission, sub = sorted(tasks_of("u-midrun"), key=lambda x: x.parent_id is not None)
+    assert (mission.status, sub.status) == ("done", "done")
+    assert len(searches) == 1          # the finished tool call was not repeated
+    assert _model_calls("Eli") == 2    # one call before the failure, one to finish: not a fresh run
+    assert "Northwind" in sub.result
+
+
+async def test_parallel_tasks_that_finished_are_kept_when_a_sibling_fails(monkeypatch):
+    t = await team("u-parallel")
+    default = fake_llm.respond
+    broken = {"on": True}
+
+    def two_delegations(messages, tool_names):
+        system = messages[0]["content"]
+        if system.startswith("You are Jarvis,") and "delegate_task" in tool_names and messages[-1]["role"] == "user":
+            ids = dict(re.findall(r"^- (\w+) \(id: (\w+)\)", system, re.M))
+            return {"tool_calls": [("delegate_task", {"agent": ids["Quinn"], "title": "Price", "brief": "Growth plan price"}),
+                                   ("delegate_task", {"agent": ids["Wren"], "title": "West", "brief": "West region call list"})]}
+        if system.startswith("You are Wren,") and broken["on"]:
+            raise RuntimeError("model provider error")
+        return default(messages, tool_names)
+
+    async def wren_fails_after_quinn_finishes(messages):
+        if messages[0]["content"].startswith("You are Wren,") and broken["on"]:
+            for _ in range(200):
+                if any(x.title == "Price" and x.status == "done" for x in tasks_of("u-parallel")):
+                    return
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(fake_llm, "respond", two_delegations)
+    monkeypatch.setattr(fake_llm, "before", wren_fails_after_quinn_finishes)
+    await runtime.chat(t["Jarvis"], "Two things please")
+    await runtime.idle()
+    quinn_calls = _model_calls("Quinn")
+    by_title = {x.title: x for x in tasks_of("u-parallel")}
+    assert by_title["Price"].status == "done" and by_title["West"].status == "failed"
+
+    broken["on"] = False
+    runtime.retry(by_title["West"])
+    await runtime.idle()
+    by_title = {x.title: x for x in tasks_of("u-parallel")}
+    assert all(x.status == "done" for x in by_title.values())
+    assert _model_calls("Quinn") == quinn_calls  # Quinn's finished task was not run again
+
+
+async def test_transient_errors_are_retried_automatically(monkeypatch):
+    import httpx
+    import openai
+
+    t = await team("u-transient")
+    default = fake_llm.respond
+    failures = {"left": 1}
+
+    def blip(messages, tool_names):
+        if "You are Eli" in messages[0]["content"] and failures["left"]:
+            failures["left"] -= 1
+            raise openai.APIConnectionError(request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", blip)
+    await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
+    await runtime.idle()
+    assert all(x.status == "done" for x in tasks_of("u-transient"))  # no Retry press needed
+
+
+async def test_missions_survive_a_restart_with_a_durable_checkpointer(monkeypatch, tmp_path):
+    """Checkpoints written to disk by one 'server process' are picked up by the next one."""
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    t = await team("u-restart")
+    default = fake_llm.respond
+    broken = {"on": True}
+
+    def down(messages, tool_names):
+        if "You are Eli" in messages[0]["content"] and broken["on"]:
+            raise RuntimeError("provider down")
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", down)
+    path = str(tmp_path / "checkpoints.sqlite")
+    async with AsyncSqliteSaver.from_conn_string(path) as saver:        # first server process
+        monkeypatch.setattr(engine, "checkpointer", saver)
+        engine._mission_graphs.clear()
+        await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
+        await runtime.idle()
+    mission = next(x for x in tasks_of("u-restart") if x.parent_id is None)
+    assert mission.status == "paused"
+    jarvis_calls = _model_calls("Jarvis")
+
+    broken["on"] = False
+    async with AsyncSqliteSaver.from_conn_string(path) as saver:        # after a restart
+        monkeypatch.setattr(engine, "checkpointer", saver)
+        engine._mission_graphs.clear()
+        snapshot = await engine.mission_graph().aget_state(engine.mission_config(mission.id))
+        assert snapshot.next == ("run_task",)                           # it knows exactly where it stopped
+        runtime.retry(mission)
+        await runtime.idle()
+    assert all(x.status == "done" for x in tasks_of("u-restart"))
+    assert _model_calls("Jarvis") == jarvis_calls + 1                   # only the final synthesis was new
+
+
+async def test_missions_from_before_the_engine_are_rebuilt_from_task_rows():
+    """A mission with no checkpoint (created by the previous runtime) still resumes on retry."""
+    t = await team("u-legacy")
+    mission = Task(user_id="u-legacy", room_id=t["Jarvis"].room_id, title="Old mission",
+                   brief="East region call list outreach", assignee_id=t["Jarvis"].id, status="failed")
+    runtime.save_task(mission)
+    sub = Task(user_id="u-legacy", room_id=t["Jarvis"].room_id, title="East outreach", brief="East region call list",
+               assignee_id=t["Eli"].id, created_by=t["Jarvis"].id, parent_id=mission.id, status="failed")
+    runtime.save_task(sub)
+    runtime.retry(sub)
+    await runtime.idle()
+    mission, sub = sorted(tasks_of("u-legacy"), key=lambda x: x.parent_id is not None)
+    assert (mission.status, sub.status) == ("done", "done")
 
 
 # ------------------------------ keys and auth ------------------------------

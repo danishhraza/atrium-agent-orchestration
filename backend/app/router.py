@@ -122,14 +122,16 @@ def train(user_id: str) -> dict:
     return {"samples": len(rows), "tiers_trained": sorted(model), "usable": learned(model, "probe") is not None}
 
 
-def pick(agent, text: str, creds) -> tuple[str, str, str]:
+def pick(agent, text: str, creds, seed: str | None = None) -> tuple[str, str, str]:
     """Returns (model, tier, routed_by) for this run."""
     if agent.model:
         return agent.model, "custom", "fixed"
     if agent.tier in TIERS:
         return creds.tiers[agent.tier], agent.tier, "fixed"
-    if random.random() < creds.explore_rate:
-        tier, how = random.choice(TIERS), "explore"
+    # A seed (the task id) makes the choice repeatable, so a task resumed after a failure keeps its model.
+    rng = random.Random(seed) if seed else random
+    if rng.random() < creds.explore_rate:
+        tier, how = rng.choice(TIERS), "explore"
     else:
         tier = learned(load(creds.user_id), text) if creds.router_mode == "learned" else None
         how = "learned" if tier else "heuristic"

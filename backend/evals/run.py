@@ -24,7 +24,9 @@ os.environ.setdefault("ATRIUM_DEV_AUTH", "1")  # evals run locally, outside any 
 from langfuse import Evaluation  # noqa: E402
 from sqlmodel import select  # noqa: E402
 
-from app import rag, security, telemetry  # noqa: E402
+from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
+
+from app import engine, rag, security, telemetry  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.db import Agent, Task, User, ensure_user, init_db, session  # noqa: E402
 from app.judge import judge  # noqa: E402
@@ -177,6 +179,7 @@ def main() -> int:
         print("Set OPENROUTER_API_KEY to run the evals (they call real models).")
         return 2
     init_db()
+    engine.checkpointer = InMemorySaver()  # eval missions need checkpoints but not durability
     wanted = sys.argv[1:] or list(SUITES)
     print(f"models: {settings.default_tiers}")
     print(f"langfuse: {'on - runs recorded as experiments' if telemetry.ENABLED else 'off - local run only'}\n")

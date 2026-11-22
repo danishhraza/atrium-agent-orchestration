@@ -1,24 +1,26 @@
-"""The agent runtime: run loop, task execution, delegation fan-out / synthesis fan-in, live events.
+"""The agent runtime: live events, database writes, and the entry points into the LangGraph engine.
 
-Lifecycle of a mission:
-  user -> orchestrator.chat()            orchestrator answers directly, or calls delegate_task
-       -> execute(subtask) per delegate  each assignee runs its tool loop in the background;
-                                         it may consult a teammate, hand the task off, or
-                                         (if it is a lead) delegate further down
-       -> synthesize(parent)             when every subtask of a parent is finished, the parent's
-                                         owner is re-run with all results and writes the answer
+Lifecycle of a mission (the graphs themselves are in engine.py):
+  user -> chat()             the orchestrator answers directly, or calls delegate_task
+       -> drive(mission)     a mission graph runs on thread_id = mission id:
+                               run_task    each assignee works its task through the agent graph; it may
+                                           consult a teammate, hand the task off, or delegate further
+                               synthesize  when a task's subtasks are finished, its owner writes the answer
        -> report to the user
-  Every run is logged with its cost (RunLog); finished tasks are scored by an LLM judge, and those
-  scores are what the learned router trains on.
+  Every step is checkpointed. If something fails the mission pauses; retry() continues it from the
+  last checkpoint. Every run is logged with its cost (RunLog), finished tasks are scored by an LLM
+  judge, and those scores are what the learned router trains on.
 """
 import asyncio
 import contextvars
 import time
 from dataclasses import dataclass
 
+from langchain_core.messages import HumanMessage, SystemMessage, convert_to_messages
+from langgraph.config import get_config
 from sqlmodel import or_, select
 
-from . import llm, rag, router, telemetry
+from . import engine, llm, rag, router, telemetry
 from .config import settings
 from .db import Agent, Message, RunLog, Task, new_id, now, session
 from .judge import judge
@@ -32,8 +34,8 @@ ORCHESTRATOR_GUIDE = """How to work:
 - After delegating, tell the user in one or two sentences who is doing what. Do not invent results;
   you will be called again with the real results when the work is finished.
 - For questions about progress, pending work or what agents said to each other, use team_status and read_comms.
-- If the user asks to retry, try again or continue after something failed, call retry_failed. It resumes only
-  the failed tasks; do not delegate the work again from scratch.
+- If the user asks to retry, try again or continue after something failed, call retry_failed. It continues
+  the paused work from where it stopped; do not delegate the work again from scratch.
 - Replies are shown as Markdown; keep links and tables from your team's results intact."""
 
 AGENT_GUIDE = """How to work:
@@ -84,6 +86,14 @@ class Runtime:
         t = asyncio.get_running_loop().create_task(coro, context=ctx)
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
+
+    async def idle_or_cancel(self, timeout: float = 5) -> None:
+        """On shutdown: give background work a moment, then cancel it. Cancelled missions are not lost:
+        they are resumed from their last checkpoint on the next start."""
+        if self.bg:
+            _, pending = await asyncio.wait(list(self.bg), timeout=timeout)
+            for t in pending:
+                t.cancel()
 
     async def idle(self) -> None:
         """Wait until all background work has finished (used by tests and evals)."""
@@ -146,62 +156,55 @@ class Runtime:
 
     async def run(self, agent: Agent, text: str, *, mode: str, task: Task | None = None, history: list[dict] = (),
                   depth: int = 0, session_id: str | None = None, mission_id: str | None = None) -> Run:
-        """One agent run: LLM turn -> tool calls -> LLM turn ... until it answers or hands off."""
+        """One agent run through the agent graph: model -> tools -> model ... until it answers or hands off.
+
+        Inside a mission node, the agent graph inherits the mission's checkpointer, so every step of
+        this run is saved and a resumed task continues from its last finished step.
+        """
         with session() as s:
             team = list(s.exec(select(Agent).where(Agent.room_id == agent.room_id)).all())
         boxes = rag.allowed_boxes(agent.id)
         has_reports = any(a.parent_id == agent.id for a in team)
         tools = {t.name: t for t in tools_for(agent, mode, depth, bool(boxes), has_reports)}
-        specs = [t.spec for t in tools.values()]
         creds = llm.creds(agent.user_id)  # raises llm.MissingKey if the user has not added a key
-        model, tier, routed_by = router.pick(agent, text, creds)
-        started = time.monotonic()
+        seed = f"{task.id}:{mode}:{agent.id}" if task else None
+        model, tier, routed_by = router.pick(agent, text, creds, seed=seed)
+        await llm.models()  # price list, for runs where OpenRouter does not report cost
+        chat = llm.chat_model(creds.key, model)
+        if tools:
+            chat = chat.bind_tools([t.spec for t in tools.values()])
         ctx = Ctx(rt=self, creds=creds, agent=agent, text=text, mode=mode, task=task, mission_id=mission_id, depth=depth)
-        usage = ctx.usage
-        messages = [{"role": "system", "content": self._system_prompt(agent, mode, team, boxes)},
-                    *history, {"role": "user", "content": text}]
+        context = engine.AgentContext(rt=self, ctx=ctx, chat=chat, model=model, tools=tools)
+        start = {
+            "messages": [SystemMessage(self._system_prompt(agent, mode, team, boxes)), *convert_to_messages(list(history)),
+                         HumanMessage(text)],
+            "steps": 0, "handed_off": False, "spawned": [], "usage": {"input": 0, "output": 0, "cost": 0.0},
+        }
+        config = {"recursion_limit": 2 * settings.max_steps + 5, "run_name": f"{agent.name} · {mode}"}
+        if not _inside_graph():  # a mission passes its callbacks down; a standalone run brings its own
+            config["callbacks"] = telemetry.callbacks()
 
+        started = time.monotonic()
         self.active[agent.id] = self.active.get(agent.id, 0) + 1
         try:
-            if depth == 0:  # a consult (depth > 0) nests inside the caller's trace instead
-                attrs = telemetry.trace_attrs(
-                    user_id=agent.user_id, session_id=session_id or f"chat-{agent.id}",
-                    tags=[f"agent:{agent.name}", f"tier:{tier}", f"mode:{mode}", f"router:{routed_by}"],
-                    trace_name=f"{agent.name} · {mode}", metadata={"model": model, "task_id": task.id if task else ""})
-            else:
-                attrs = _null()
+            attrs = telemetry.trace_attrs(
+                user_id=agent.user_id, session_id=session_id or f"chat-{agent.id}",
+                tags=[f"agent:{agent.name}", f"tier:{tier}", f"mode:{mode}", f"router:{routed_by}"],
+                trace_name=f"{agent.name} · {mode}", metadata={"model": model, "task_id": task.id if task else ""},
+            ) if depth == 0 else _null()  # a consult nests inside the caller's trace
             with attrs, telemetry.observation(agent.name, as_type="agent", input=text,
                                               metadata={"mode": mode, "tier": tier}) as root:
-                final = "I ran out of steps before finishing this."
-                for _ in range(settings.max_steps):
-                    self.set_state(agent, "thinking", mode)
-                    out = await llm.complete(creds.key, model, messages, specs, name=f"{agent.name}-llm")
-                    for k in usage:
-                        usage[k] += out["usage"][k] or 0
-                    messages.append(out["raw"])
-                    if not out["tool_calls"]:
-                        final = out["content"]
-                        break
-                    for call in out["tool_calls"]:
-                        self.set_state(agent, "tool", call["name"])
-                        with telemetry.observation(call["name"], as_type="tool", input=call["arguments"]) as obs:
-                            try:
-                                result = await tools[call["name"]].fn(ctx, **call["arguments"])
-                            except Exception as e:  # the model sees the error and can recover
-                                result = f"Error: {type(e).__name__}: {e}"
-                            obs.update(output=result)
-                        messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-                    if ctx.handed_off:
-                        final = "Handed off."
-                        break
+                out = await engine.agent_graph.ainvoke(start, config, context=context)
+                final = engine.final_text(out)
                 root.update(output=final)
                 trace_id = telemetry.current_trace_id()
+            ctx.spawned, ctx.handed_off, ctx.usage = out["spawned"], out["handed_off"], out["usage"]
             log_id = None
-            if depth == 0:  # a consult (depth > 0) is billed to the run that asked; see tools.message_agent
+            if depth == 0:  # a consult is billed to the run that asked (see tools.message_agent)
                 log = RunLog(user_id=agent.user_id, agent_id=agent.id, task_id=task.id if task else None,
                              trace_id=trace_id, mode=mode, tier=tier, routed_by=routed_by, model=model,
-                             text=text[:2000], input_tokens=usage["input"], output_tokens=usage["output"],
-                             cost=usage["cost"], latency=time.monotonic() - started)
+                             text=text[:2000], input_tokens=ctx.usage["input"], output_tokens=ctx.usage["output"],
+                             cost=ctx.usage["cost"], latency=time.monotonic() - started)
                 with session() as s:
                     s.add(log)
                     s.commit()
@@ -209,10 +212,7 @@ class Runtime:
             return Run(final, trace_id, ctx, log_id)
         finally:
             self.active[agent.id] -= 1
-            if self.active[agent.id] == 0:
-                self.set_state(agent, "idle")
-            else:
-                self.set_state(agent, "thinking")
+            self.set_state(agent, "idle" if self.active[agent.id] == 0 else "thinking")
 
     # ------------------------------ user-facing entry point ------------------------------
 
@@ -226,9 +226,9 @@ class Runtime:
         return [{"role": "user" if m.sender == "user" else "assistant", "content": m.content} for m in reversed(msgs)]
 
     async def chat(self, agent: Agent, content: str) -> Message:
-        """The user messages any agent and gets one reply. Work the agent delegates continues in the background."""
-        uid = agent.user_id
-        history = self._history(uid, agent.id)
+        """The user messages any agent and gets one reply. Work the agent delegates runs as a mission
+        graph in the background."""
+        history = self._history(agent.user_id, agent.id)
         self.say(agent, "user", agent.id, "chat", content)
         mission_id = new_id()
         try:
@@ -242,16 +242,56 @@ class Runtime:
         reply = self.say(agent, agent.id, "user", "chat", run.text,
                          task_id=mission.id if mission else None, trace_id=run.trace_id)
         if mission:
-            self._fan_out(mission, run.ctx.spawned)
+            mission.status = "waiting"
+            self.save_task(mission)
+            status = {mission.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
+            self._bg(self.drive(mission.id, {"root": mission.id, "status": status}), fresh_context=True)
         return reply
 
-    # ------------------------------ tasks ------------------------------
+    # ------------------------------ missions ------------------------------
 
-    def _fan_out(self, parent: Task, subtask_ids: list[str]) -> None:
-        parent.status = "waiting"
-        self.save_task(parent)
-        for tid in subtask_ids:
-            self._bg(self.execute(tid), fresh_context=True)
+    async def drive(self, mission_id: str, start: dict | None) -> None:
+        """Run (start=initial state) or resume (start=None) a mission graph until it ends or fails.
+
+        On failure the graph is left paused at its last checkpoint: work that finished stays finished,
+        and retry() resumes from exactly there.
+        """
+        graph = engine.mission_graph()
+        try:
+            await graph.ainvoke(start, engine.mission_config(mission_id), context=engine.MissionContext(rt=self))
+        except Exception as e:
+            self._paused(mission_id, e)
+
+    def _paused(self, mission_id: str, error: BaseException) -> None:
+        with session() as s:
+            mission = s.get(Task, mission_id)
+            tree = self._tree(s, mission_id)
+            owner = s.get(Agent, mission.assignee_id)
+        for t in tree:
+            if t.status == "in_progress":  # cancelled when a sibling failed; it resumes with the rest
+                t.status = "pending"
+                self.save_task(t)
+        failed = [t for t in tree if t.status == "failed" and t.id != mission_id]
+        lines = [f"- **{t.title}**: {t.result}" for t in failed] or [f"- {llm.friendly_error(error)}"]
+        mission.status = "paused"
+        mission.result = "Paused. This could not be finished:\n" + "\n".join(lines) + \
+            "\n\nFinished work is kept. Press **Retry** on this task (or ask me to try again) to continue from here."
+        self.save_task(mission)
+        if owner:
+            self.say(mission, owner.id, mission.created_by, "report", mission.result, task_id=mission.id)
+
+    def _tree(self, s, root_id: str) -> list[Task]:
+        """The root task and all its descendants."""
+        out, frontier = [], [root_id]
+        while frontier:
+            rows = s.exec(select(Task).where(Task.id.in_(frontier))).all()
+            out += rows
+            frontier = list(s.exec(select(Task.id).where(Task.parent_id.in_([r.id for r in rows]))).all())
+        return out
+
+    def children(self, task_id: str) -> list[str]:
+        with session() as s:
+            return list(s.exec(select(Task.id).where(Task.parent_id == task_id)).all())
 
     def _root_id(self, task: Task) -> str:
         with session() as s:
@@ -259,89 +299,100 @@ class Runtime:
                 task = s.get(Task, task.parent_id)
         return task.id
 
-    async def execute(self, task_id: str) -> None:
+    async def work_on(self, task_id: str) -> dict[str, str]:
+        """The mission graph's run_task node: one agent works one task. Returns status changes."""
         with session() as s:
             task = s.get(Task, task_id)
             agent = s.get(Agent, task.assignee_id)
-        async with self.locks.setdefault(agent.id, asyncio.Lock()):
+        async with self.locks.setdefault(agent.id, asyncio.Lock()):  # one task at a time per agent
             task.status = "in_progress"
             self.save_task(task)
             try:
                 run = await self.run(agent, f"Task: {task.title}\n\n{task.brief}", mode="task", task=task,
                                      session_id=self._root_id(task))
             except Exception as e:
-                await self._finish(task, agent, llm.friendly_error(e), None, status="failed")
-                return
+                task.status, task.result = "failed", llm.friendly_error(e)
+                self.save_task(task)
+                raise  # transient errors are retried by the graph's RetryPolicy; others pause the mission
         task.trace_id = run.trace_id
-        if run.ctx.handed_off:          # the handoff tool already reassigned it; the new owner starts now
+        if run.ctx.handed_off:  # handoff_task already reassigned it; the new owner picks it up next
             self.save_task(task)
-            self._bg(self.execute(task.id), fresh_context=True)
-        elif run.ctx.spawned:           # a lead delegated further: wait for its reports
-            self._fan_out(task, run.ctx.spawned)
-        else:
-            await self._finish(task, agent, run.text, run)
+            return {task.id: "pending"}
+        if run.ctx.spawned:     # a lead delegated further: it waits for its reports
+            task.status = "waiting"
+            self.save_task(task)
+            return {task.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
+        await self._finish(task, agent, run.text, run)
+        return {task.id: "done"}
 
-    async def _finish(self, task: Task, agent: Agent, text: str, run: Run | None, status: str = "done") -> None:
-        trace_id = run.trace_id if run else None
-        task.status, task.result = status, text
-        self.save_task(task)
-        if run and status == "done" and run.ctx.creds.judge_enabled:
-            self._bg(self._judge(task, run), fresh_context=True)
-        to_user = task.created_by == "user"
-        self.say(task, agent.id, task.created_by, "report" if to_user else "result", text,
-                 task_id=task.id, trace_id=trace_id)
-        if task.parent_id:
-            with session() as s:
-                parent = s.get(Task, task.parent_id)
-                siblings = s.exec(select(Task).where(Task.parent_id == parent.id)).all()
-            if parent.status == "waiting" and all(t.status in ("done", "failed") for t in siblings):
-                parent.status = "in_progress"  # claimed synchronously, so only one synthesis starts
-                self.save_task(parent)
-                self._bg(self.synthesize(parent, siblings), fresh_context=True)
-
-    def retry(self, task: Task) -> int:
-        """Resume failed work from where it stopped, without redoing what already succeeded.
-
-        Every task is a saved row with its brief, owner and result, so that row is the checkpoint:
-          - a failed task with no subtasks is run again by the same agent from its brief
-          - a task whose subtasks failed retries only those subtasks; finished ones keep their results
-          - a task whose subtasks all finished but whose own summary failed is only re-summarised
-        Its ancestors go back to "waiting", so results flow up and the final report is rewritten.
-        Returns how many tasks were restarted.
-        """
+    async def synthesize(self, task_id: str) -> dict[str, str]:
+        """The mission graph's synthesize node: every subtask is finished; the owner writes the answer."""
         with session() as s:
-            children = list(s.exec(select(Task).where(Task.parent_id == task.id)).all())
-            ancestors, cur = [], task
-            while cur.parent_id:
-                cur = s.get(Task, cur.parent_id)
-                ancestors.append(cur)
-        failed = [c for c in children if c.status == "failed"]
-        if failed:
-            return sum(self.retry(c) for c in failed)
-        for a in ancestors:
-            a.status = "waiting"
-            self.save_task(a)
-        if children:  # the work is done; only this task's own synthesis failed
-            task.status = "in_progress"
-            self.save_task(task)
-            self._bg(self.synthesize(task, children), fresh_context=True)
-        else:
-            task.status, task.result = "pending", ""
-            self.save_task(task)
-            self._bg(self.execute(task.id), fresh_context=True)
-        return 1
-
-    async def synthesize(self, parent: Task, children: list[Task]) -> None:
-        with session() as s:
+            parent = s.get(Task, task_id)
             agent = s.get(Agent, parent.assignee_id)
+            children = s.exec(select(Task).where(Task.parent_id == task_id).order_by(Task.created_at)).all()
             names = {a.id: a.name for a in s.exec(select(Agent).where(Agent.room_id == parent.room_id)).all()}
+        parent.status = "in_progress"
+        self.save_task(parent)
         results = "\n\n".join(f"### {names.get(c.assignee_id, '?')} — {c.title} [{c.status}]\n{c.result}" for c in children)
         text = f"Original request:\n{parent.brief}\n\nResults from your team:\n\n{results}"
         try:
             run = await self.run(agent, text, mode="synthesize", task=parent, session_id=self._root_id(parent))
-            await self._finish(parent, agent, run.text, run)
         except Exception as e:
-            await self._finish(parent, agent, llm.friendly_error(e), None, status="failed")
+            parent.status, parent.result = "failed", llm.friendly_error(e)
+            self.save_task(parent)
+            raise
+        await self._finish(parent, agent, run.text, run)
+        return {parent.id: "done"}
+
+    async def _finish(self, task: Task, agent: Agent, text: str, run: Run) -> None:
+        task.status, task.result = "done", text
+        self.save_task(task)
+        if run.ctx.creds.judge_enabled:
+            self._bg(self._judge(task, run), fresh_context=True)
+        to_user = task.created_by == "user"
+        self.say(task, agent.id, task.created_by, "report" if to_user else "result", text,
+                 task_id=task.id, trace_id=run.trace_id)
+
+    def retry(self, task: Task) -> int:
+        """Continue a paused mission from its last checkpoint. Only the work that failed runs again,
+        from the step it failed on; finished work keeps its results. Returns how many tasks failed."""
+        root_id = self._root_id(task)
+        with session() as s:
+            tree = self._tree(s, root_id)
+        failed = [t for t in tree if t.status in ("failed", "paused")]
+        for t in tree:
+            if t.status in ("failed", "paused"):
+                t.status = "waiting" if t.id == root_id else "pending"
+                self.save_task(t)
+        self._bg(self._resume(root_id), fresh_context=True)
+        return len([t for t in failed if t.id != root_id]) or len(failed)
+
+    async def _resume(self, mission_id: str) -> None:
+        snapshot = await engine.mission_graph().aget_state(engine.mission_config(mission_id))
+        if snapshot.next:
+            await self.drive(mission_id, None)  # the normal case: continue from the saved checkpoint
+            return
+        # No checkpoint to continue from (a mission from before the graph engine existed, or one whose
+        # graph had ended): rebuild the schedule from the task rows. Finished tasks are not redone.
+        with session() as s:
+            tree = self._tree(s, mission_id)
+        status = {t.id: "done" if t.status == "done" else "pending" for t in tree}
+        parents = {t.parent_id for t in tree if t.parent_id}
+        for t in tree:
+            unfinished_kids = t.id in parents and any(status[c.id] != "done" for c in tree if c.parent_id == t.id)
+            if unfinished_kids or t.id == mission_id:
+                status[t.id] = "waiting"
+        await self.drive(mission_id, {"root": mission_id, "status": status})
+
+    def resume_unfinished(self) -> int:
+        """On startup: continue every mission that was running when the server stopped."""
+        with session() as s:
+            ids = s.exec(select(Task.id).where(Task.parent_id == None,  # noqa: E711
+                                               Task.status.in_(["pending", "in_progress", "waiting"]))).all()
+        for mission_id in ids:
+            self._bg(self._resume(mission_id), fresh_context=True)
+        return len(ids)
 
     async def _judge(self, task: Task, run: Run) -> None:
         """Online eval: score a finished task. The score goes on the Langfuse trace and on the RunLog
@@ -362,6 +413,14 @@ class Runtime:
                 log.score = value
                 s.add(log)
                 s.commit()
+
+
+def _inside_graph() -> bool:
+    try:
+        get_config()
+        return True
+    except RuntimeError:
+        return False
 
 
 class _null:

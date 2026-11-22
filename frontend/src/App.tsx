@@ -142,7 +142,7 @@ export default function App({ account }: { account: ReactNode }) {
   };
   const name = (id: string) => (id === "user" ? "You" : agents.find((a) => a.id === id)?.name ?? "former agent");
   const current = agents.find((a) => a.id === selected);
-  const openTasks = tasks.filter((t) => !["done", "failed"].includes(t.status)).length;
+  const openTasks = tasks.filter((t) => !["done", "failed", "paused"].includes(t.status)).length;
   const needsKey = settings && !settings.has_key;
 
   return (
@@ -257,7 +257,7 @@ function Tasks({ tasks, name, run }: { tasks: Task[]; name: (id: string) => stri
         <span className={`chip s-${t.status}`}>{t.status.replace("_", " ")}</span>
         <span className="title">{t.title}</span>
         <span className="owner">{name(t.assignee_id)}{t.handoffs > 0 && ` · ${t.handoffs} handoff${t.handoffs > 1 ? "s" : ""}`}</span>
-        {(t.status === "failed" || sorted.some((c) => c.parent_id === t.id && c.status === "failed")) && (
+        {(t.status === "failed" || t.status === "paused" || sorted.some((c) => c.parent_id === t.id && c.status === "failed")) && (
           <button className="retry" title="Run only the failed work again; finished tasks keep their results"
                   onClick={(e) => { e.stopPropagation(); run(() => api.retryTask(t.id)); }}>Retry</button>
         )}

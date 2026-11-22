@@ -15,14 +15,15 @@ own OpenRouter key.
                          events │ WebSocket       REST │
 ┌───────────────────────────────┴──────────────────────▼──────────────────────────────┐
 │ FastAPI                                                                              │
-│  ┌───────────── Runtime (asyncio) ─────────────┐   ┌────────── Knowledge ─────────┐  │
-│  │ run loop: LLM turn → tool calls → LLM turn  │   │ boxes · documents · chunks   │  │
-│  │ chat · execute · fan-out · synthesize       │──▶│ search filtered by AgentBox  │  │
-│  └──────┬──────────────────────┬───────────────┘   └──────────────────────────────┘  │
-│         │ every LLM call       │ every run / tool / retrieval                        │
+│  ┌──────────── LangGraph engine ───────────────┐   ┌────────── Knowledge ─────────┐  │
+│  │ agent graph:   model ⇄ tools                │   │ boxes · documents · chunks   │  │
+│  │ mission graph: dispatch → run_task ∥ … →    │──▶│ search filtered by AgentBox  │  │
+│  │                synthesize   (checkpointed)  │   └──────────────────────────────┘  │
+│  └──────┬──────────────────────┬───────────────┘                                     │
+│         │ every model call     │ every graph step / tool / retrieval                 │
 │  ┌──────▼──────┐        ┌──────▼──────┐        ┌────────────────────────────────┐    │
-│  │   LiteLLM   │        │  Langfuse   │        │ SQLite or Postgres (agents,    │    │
-│  │ tier router │        │ traces+evals│        │ messages, boxes, chunks, runs) │    │
+│  │ ChatOpenAI  │        │  Langfuse   │        │ SQLite or Postgres: app tables │    │
+│  │ tier router │        │ traces+evals│        │ + LangGraph checkpoints        │    │
 │  └──────┬──────┘        └─────────────┘        └────────────────────────────────┘    │
 └─────────┼────────────────────────────────────────────────────────────────────────────┘
           ▼
@@ -65,8 +66,9 @@ document) to "search the other team's list" simply has no rows to find. This is 
 deterministic test and an eval gate (`box_leak` must be 0).
 
 **Model per agent, or by difficulty.** Each agent picks `fast`, `balanced`, `smart`, an explicit
-OpenRouter model id, or `auto`. Each user maps the three tiers to models of their choice. LiteLLM is
-the client library, pointed at OpenRouter.
+OpenRouter model id, or `auto`. Each user maps the three tiers to models of their choice. The client is
+LangChain's `ChatOpenAI` pointed at OpenRouter's OpenAI-compatible API: OpenRouter is already the
+multi-provider gateway, so no second abstraction layer is needed.
 
 **The learned router.** For `auto` agents the question is "what is the cheapest tier that will do
 this well enough?".
@@ -151,14 +153,50 @@ ephemeral disk; move them to object storage if you need to keep or re-index them
 `--reload` only watches code. Changing the database URL starts with empty tables, and switching from
 dev auth to Clerk gives you a new user id, so earlier local data will not appear under the new login.
 
+## The engine (LangGraph)
+
+Execution is two LangGraph graphs, in [backend/app/engine.py](../backend/app/engine.py).
+
+**The agent graph** is one agent working: `model → tools → model …` until the model answers without
+asking for a tool, hands its task off, or reaches `ATRIUM_MAX_STEPS`. Its state is the message list,
+the step count, the subtasks it delegated and the tokens and dollars it spent. The tools node is our
+own rather than LangGraph's prebuilt `ToolNode`, because each agent's tool set depends on its room,
+its reports and its knowledge boxes.
+
+**The mission graph** runs a delegated request as a scheduler over the task tree:
+
+```
+START → dispatch ──Send──▶ run_task (task A) ─┐
+           ▲     ├─Send──▶ run_task (task B) ─┤   all pending tasks run in parallel
+           │     └─Send──▶ synthesize (task C)┤   a task whose subtasks are finished is summarised
+           └──────────────────────────────────┘   repeat until the root task is done
+```
+
+`run_task` runs one agent on one task through the agent graph. The agent finishes (task `done`), hands
+off (task back to `pending` with a new owner), or, if it is a lead, delegates further (its subtasks
+become `pending` and it `waiting`s for them). All branches flow back into `dispatch`, the join point,
+so routing always sees every branch's result: the standard LangGraph map-reduce shape.
+
+**Checkpointing.** The mission graph is compiled with a checkpointer and runs on
+`thread_id = mission id`. The agent graph runs as a subgraph inside `run_task` and inherits the
+checkpointer, so state is saved after every model call and every tool call of every agent. The
+checkpointer is Postgres in production (same database as the app; LangGraph creates its own
+`checkpoint*` tables, outside our Alembic schema), SQLite locally, and in-memory in tests. On Windows
+the Postgres saver runs its queries in worker threads, because psycopg's async mode cannot run on the
+event loop uvicorn uses there.
+
+**The task table** is still where the UI reads tasks from: nodes write each task's status and result
+as they go. The graph's state is what drives execution; the rows are its readable mirror.
+
 ## Request lifecycle
 
-1. `POST /api/chat` → `Runtime.chat(orchestrator, text)`.
-2. Orchestrator run: it answers, or calls `delegate_task` one or more times. The first delegation
-   opens a mission task; each delegation creates a subtask.
-3. Reply returns to the user. Subtasks start (`execute`), one at a time per agent.
-4. Each assignee runs its loop. It may search its boxes, consult a peer, hand off, or delegate further.
-5. When the last subtask of a parent finishes, `synthesize` re-runs the parent with all results.
+1. `POST /api/chat` → `Runtime.chat(orchestrator, text)` runs the orchestrator through the agent graph.
+2. It answers, or calls `delegate_task` one or more times. The first delegation opens a mission task;
+   each delegation creates a subtask.
+3. The reply returns to the user, and a mission graph starts in the background for the subtasks.
+4. Each assignee works its task. It may search its boxes, consult a peer, hand off, or delegate further.
+   Each agent works one task at a time; different agents work in parallel.
+5. When the last subtask of a parent finishes, the mission graph runs `synthesize` for the parent.
 6. The root result is sent to the user as the final report. Each finished task is scored by an LLM judge.
 
 Agent replies are rendered as Markdown in the chat (headings, lists, tables, links, images), and the
@@ -170,22 +208,26 @@ function of those events: an agent in the `talking` state walks to its peer's de
 
 ## Failure and resume
 
-There is no checkpointing framework (no LangGraph or similar). The `task` table is the checkpoint:
-each task row stores its brief, its owner, its status and its result, and parent/child links record
-how a mission fanned out.
+- **Transient errors retry automatically.** Network failures, timeouts, rate limits and provider
+  outages are retried by the graph's `RetryPolicy` (3 attempts, backing off). Nobody has to press anything.
+- **Other errors pause the mission.** A bad key, no credit or an unknown model needs the user to act.
+  The failed task is marked `failed` with a readable reason, the mission is marked `paused`, and the
+  orchestrator posts a report saying what stopped and that finished work is kept.
+- **Retry continues from the checkpoint.** The Retry button, `POST /api/tasks/{id}/retry`, or telling the
+  orchestrator "try again" (its `retry_failed` tool) all resume the paused graph. The failed agent
+  continues **from the step it failed on**: earlier model calls and tool calls are not repeated.
+  Parallel tasks that had finished keep their results and are not run again.
+- **One honest caveat.** When a task fails, LangGraph cancels sibling tasks still in progress at that
+  moment. They are not lost: on resume they continue from their own last finished step, so at most the
+  one step each was on is repeated.
+- **Restarts.** On startup the server resumes every mission that was running when it stopped, from its
+  last checkpoint. Paused missions wait for the user.
+- **Missions from before the engine** (no checkpoint) are rebuilt from the task rows on retry: finished
+  tasks are kept and the rest run.
 
-- **Granularity is the task.** When an agent run fails (out of credit, provider error), its task is
-  marked `failed` with a readable reason. Finished sibling tasks keep their results.
-- **Retry resumes, it does not restart.** `Runtime.retry` re-runs only failed tasks, with the same
-  agent and brief; if all subtasks finished and only the summary failed, it only re-summarises. Ancestors
-  go back to `waiting`, so the final report is rewritten once the retried work lands.
-- **Three ways to trigger it:** the Retry button on a failed task (Tasks tab), `POST /api/tasks/{id}/retry`,
-  or telling the orchestrator "try again", which calls its `retry_failed` tool instead of delegating afresh.
-- **What is not saved:** progress *inside* one agent run. If an agent fails on its fourth tool call, the
-  retry starts that agent's run from its brief, not from the fourth step. Saving each step's message
-  history per run would add that; so far a single run is short enough that it has not been worth it.
-- **Not covered:** a server restart mid-mission. Tasks left `in_progress` stay that way until retried by
-  hand; resuming them automatically on startup is the next step toward durable execution.
+All of this is covered by tests: resume inside a task without redoing finished steps, finished parallel
+tasks kept, automatic retry of transient errors, and resuming from an on-disk checkpoint after a
+simulated restart.
 
 ## What is deliberately simple today, and the upgrade path
 
@@ -193,7 +235,8 @@ how a mission fanned out.
 |---|---|---|
 | SQLite by default; Postgres via `ATRIUM_DATABASE_URL` | any deployment | set the URL (no Docker needed with a hosted Postgres) |
 | Brute-force cosine in numpy | > ~50k chunks | pgvector; only `rag.search` changes |
-| In-process asyncio task runner | work must survive a restart | a durable queue (Arq/Celery/Temporal); `Runtime.execute` is already the unit of work |
+| Missions run in the web process (checkpointed, resumed on restart) | several web servers, or long missions | a worker process taking missions from a queue; the mission graph is already the unit of work |
+| Live events through an in-memory WebSocket hub | more than one server | Redis pub/sub |
 | Router trains on demand (button) | steady traffic | retrain on a schedule; pool anonymised data across users for cold start |
 | Three built-in optional tools | users need their own systems | MCP client: let users attach MCP servers per agent |
 
@@ -205,4 +248,3 @@ how a mission fanned out.
   critique each other, and let the orchestrator synthesize. The fan-out/fan-in machinery already exists.
 - **Human-in-the-loop approvals**: a task state `needs_approval` for risky tools (send email, spend money).
 - **Per-agent memory**: a private, writable knowledge box each agent appends its own notes to.
-- **Durable execution**: resume a mission after a crash from the task table.

@@ -2,7 +2,6 @@
 and every query is scoped to that user id."""
 import asyncio
 import os
-import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -13,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import llm, rag, router, security, telemetry
+from . import engine, llm, rag, router, security, telemetry
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, Box, Chunk, Document, Message, Room, RunLog, Task, User, create_room,
                  ensure_user, init_db, orchestrator, session)
@@ -30,7 +29,12 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set ATRIUM_CLERK_PUBLISHABLE_KEY, or ATRIUM_DEV_AUTH=1 for local development.")
     security.encrypt("startup-check")  # fail now, not on first key save, if ATRIUM_SECRET_KEY is missing
     init_db()
-    yield
+    async with engine.open_checkpointer():
+        resumed = runtime.resume_unfinished()  # missions interrupted by a restart carry on
+        if resumed:
+            print(f"Resuming {resumed} unfinished mission(s)")
+        yield
+        await runtime.idle_or_cancel()
     telemetry.flush()
 
 
@@ -271,7 +275,7 @@ async def retry_task(task_id: str, user: str = Depends(current_user)):
     task = owned(Task, task_id, user)
     with session() as s:
         failed_child = s.exec(select(Task).where(Task.parent_id == task_id, Task.status == "failed")).first()
-    if task.status != "failed" and not failed_child:  # a mission can finish "done" while reporting a failed subtask
+    if task.status not in ("failed", "paused") and not failed_child:  # a mission can finish "done" while reporting a failed subtask
         raise HTTPException(422, "nothing failed here to retry")
     return {"restarted": runtime.retry(task)}
 
@@ -324,21 +328,12 @@ async def save_settings(data: SettingsIn, user: str = Depends(current_user)):
         return _settings_view(me)
 
 
-_models: dict = {"at": 0.0, "data": []}
-
-
 @app.get("/api/models")
 async def models(user: str = Depends(current_user)):
-    """Tool-capable OpenRouter models with prices, for the tier pickers. Cached for an hour."""
-    if time.time() - _models["at"] > 3600:
-        async with httpx.AsyncClient(timeout=20) as client:
-            data = (await client.get(f"{llm.OPENROUTER}/models")).json()["data"]
-        _models["data"] = [
-            {"id": m["id"], "name": m["name"], "input": float(m["pricing"]["prompt"]) * 1e6,
+    """Tool-capable OpenRouter models with prices per million tokens, for the tier pickers."""
+    return [{"id": m["id"], "name": m["name"], "input": float(m["pricing"]["prompt"]) * 1e6,
              "output": float(m["pricing"]["completion"]) * 1e6}
-            for m in data if "tools" in (m.get("supported_parameters") or [])]
-        _models["at"] = time.time()
-    return _models["data"]
+            for m in (await llm.models()).values() if "tools" in (m.get("supported_parameters") or [])]
 
 
 @app.get("/api/router")

@@ -6,6 +6,8 @@ Trace model (see docs/LANGFUSE_GUIDE.md):
   agent    observation = the run, and nested consults of other agents
   generation observation = each LLM call (model, tokens, cost)
   tool / retriever observation = each tool call / knowledge-box search
+  graph and model spans          = from Langfuse's LangChain callback (callbacks()), passed to every
+                                   LangGraph run: each node, each model call with tokens and cost
 """
 import os
 from contextlib import contextmanager
@@ -41,6 +43,15 @@ def trace_attrs(*, user_id: str, session_id: str, tags: list[str], trace_name: s
     meta = {k: str(v)[:200] for k, v in (metadata or {}).items()}
     with propagate_attributes(user_id=user_id, session_id=session_id, tags=tags, trace_name=trace_name, metadata=meta):
         yield
+
+
+def callbacks() -> list:
+    """LangChain/LangGraph callbacks that trace graph steps and model calls into Langfuse."""
+    if not _client:
+        return []
+    from langfuse.langchain import CallbackHandler
+
+    return [CallbackHandler()]
 
 
 def current_trace_id() -> str | None:

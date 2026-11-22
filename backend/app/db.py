@@ -96,7 +96,7 @@ class Task(SQLModel, table=True):
     room_id: str = Field(index=True)
     title: str
     brief: str = ""
-    status: str = "pending"        # pending | in_progress | waiting | done | failed
+    status: str = "pending"        # pending | in_progress | waiting | done | failed | paused (a mission stopped by a failure)
     assignee_id: str
     created_by: str = "user"       # agent id or "user"
     parent_id: str | None = Field(default=None, index=True)

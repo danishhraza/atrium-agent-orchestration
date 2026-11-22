@@ -18,6 +18,9 @@ those live in `pytest` (see "What goes where" at the end).
 3. Restart the backend. A "Langfuse on" pill appears in the header.
 
 All Langfuse code is in [backend/app/telemetry.py](../backend/app/telemetry.py). Without keys it is a no-op.
+Graph steps and model calls are traced by Langfuse's LangChain callback, passed to every LangGraph run,
+so each node of the agent and mission graphs appears as a span with its timing, and each model call
+as a generation with tokens and cost.
 
 ## 2. How Atrium maps onto Langfuse
 

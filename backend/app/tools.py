@@ -262,7 +262,7 @@ async def retry_failed(ctx: Ctx) -> str:
     with session() as s:  # climb to the mission the newest failure belongs to, and retry that whole mission
         while newest.parent_id:
             newest = s.get(Task, newest.parent_id)
-    if newest.status not in ("failed", "done", "waiting"):
+    if newest.status not in ("failed", "done", "waiting", "paused"):
         return "That work is already running again."
     n = ctx.rt.retry(newest)
     return f"Restarted {n} failed task(s) from mission '{newest.title}'. The report will follow when they finish."

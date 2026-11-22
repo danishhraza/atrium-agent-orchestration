@@ -1,10 +1,16 @@
-"""A scripted stand-in for llm.complete, used only by the test-suite.
+"""A scripted chat model, used only by the test-suite.
 
-It follows fixed rules so the platform mechanics (delegation, handoff, isolation, lifecycle) can be
-tested deterministically and for free. The application itself has no mock mode.
+It is a real LangChain chat model (supports bind_tools and tool calls), so the LangGraph agent and
+mission graphs run exactly as in production; only the replies are rule-based. Tests change behaviour by
+replacing `respond`. The application itself has no mock mode.
 """
 import json
 import re
+from typing import Any, ClassVar
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
 USAGE = {"input": 10, "output": 5, "cost": 0.001}
 
@@ -14,32 +20,77 @@ def _words(text: str) -> set[str]:
 
 
 def say(content: str) -> dict:
-    return {"content": content, "tool_calls": [], "raw": {"role": "assistant", "content": content}, "usage": dict(USAGE)}
+    return {"content": content}
 
 
 def call(tool: str, **args) -> dict:
-    tc = {"id": "call_1", "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
-    return {"content": "", "tool_calls": [{"id": "call_1", "name": tool, "arguments": args}],
-            "raw": {"role": "assistant", "content": None, "tool_calls": [tc]}, "usage": dict(USAGE)}
+    return {"tool": tool, "args": args}
 
 
-async def complete(key, model, messages, tools=None, name="llm") -> dict:
-    names = {t["function"]["name"] for t in tools or []}
+def respond(messages: list[dict], tool_names: set[str]) -> dict:
+    """The default script. `messages` are {role, content} dicts; returns say(...) or call(...)."""
     system = messages[0]["content"]
-    if name == "judge":
+    if "You are grading" in system:
         return say('{"score": 0.9, "reason": "scripted"}')
     last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
     text = messages[last_user]["content"]
     results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
     if results:  # second turn: wrap up from what the tools returned
         return say("[fake] " + " | ".join(r[:400] for r in results))
-    if "team_status" in names and re.search(r"\b(status|update|pending|progress)\b", text.lower()):
+    if "team_status" in tool_names and re.search(r"\b(status|update|pending|progress)\b", text.lower()):
         return call("team_status")
-    if "delegate_task" in names:
+    if "delegate_task" in tool_names:
         roster = re.findall(r"^- (.+?) \(id: (\w+)\) — (.*)$", system, re.M)
         best = max(((len(_words(text) & _words(f"{n} {role}")), aid) for n, aid, role in roster), default=(0, ""))
         if best[0] > 0:
             return call("delegate_task", agent=best[1], title=text[:60], brief=text)
-    if "search_knowledge" in names:
+    if "search_knowledge" in tool_names:
         return call("search_knowledge", query=text[:300])
     return say(f"[fake] {text[:400]}")
+
+
+async def before(messages: list[dict]) -> None:
+    """Awaited before every reply. Tests replace it to make one agent wait for another."""
+
+
+ROLES = {"system": "system", "human": "user", "ai": "assistant", "tool": "tool"}
+
+
+class FakeChat(BaseChatModel):
+    tool_names: list[str] = []
+    calls: ClassVar[list] = []  # shared log of (system prompt, reply), for assertions across instances
+
+    @property
+    def _llm_type(self) -> str:
+        return "fake"
+
+    def bind_tools(self, tools: Any, **kwargs) -> "FakeChat":
+        names = [t["function"]["name"] if isinstance(t, dict) else t.name for t in tools]
+        return self.model_copy(update={"tool_names": names})
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        raise NotImplementedError("the agent graph calls ainvoke")
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        dicts = [{"role": ROLES.get(m.type, m.type), "content": m.content if isinstance(m.content, str) else str(m.content)}
+                 for m in messages]
+        await before(dicts)  # a test can hold a call back here, to control the order of parallel agents
+        reply = respond(dicts, set(self.tool_names))  # looked up at call time, so tests can monkeypatch it
+        self.calls.append((dicts[0]["content"], reply))
+        meta = {"input_tokens": USAGE["input"], "output_tokens": USAGE["output"], "total_tokens": 15}
+        if "tool" in reply or "tool_calls" in reply:
+            pairs = reply.get("tool_calls") or [(reply["tool"], reply["args"])]
+            calls = [{"name": n, "args": a, "id": f"call_{len(self.calls)}_{i}"} for i, (n, a) in enumerate(pairs)]
+            msg = AIMessage(content="", tool_calls=calls,
+                            usage_metadata=meta, response_metadata={"token_usage": {"cost": USAGE["cost"]}})
+        else:
+            msg = AIMessage(content=reply["content"], usage_metadata=meta, response_metadata={"token_usage": {"cost": USAGE["cost"]}})
+        return ChatResult(generations=[ChatGeneration(message=msg)])
+
+
+def chat_model(key: str, model: str) -> FakeChat:
+    return FakeChat()
+
+
+def tool_args(reply: dict) -> str:
+    return json.dumps(reply.get("args", {}))

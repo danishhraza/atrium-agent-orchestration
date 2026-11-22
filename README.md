@@ -17,8 +17,9 @@ to each other to talk.
 - **Learned model routing**: "auto" agents get the cheapest model tier predicted to pass, from a
   router trained on the user's own judged runs. A benchmark reports cost and quality against always
   using the top model.
-- **Resume after failure**: if an agent fails (out of credit, provider error), retry just that task;
-  finished work is kept and the report is rewritten.
+- **Durable missions (LangGraph)**: every step of every agent is checkpointed. Transient errors retry
+  on their own; anything else pauses the mission, and Retry continues from the exact step that failed.
+  Missions interrupted by a restart carry on when the server comes back.
 - **Readable answers**: agent replies render as Markdown, so lists, comparison tables, links and
   images show properly in the chat.
 - **Observable and evaluated**: every run traced in Langfuse and costed locally; LLM-judge scores on
@@ -91,11 +92,12 @@ cd backend && uv run python -m evals.router_bench --limit 12
 ```
 backend/app/db.py          tables (rooms, agents, tasks, ...) and startup migration
 backend/migrations/        Alembic schema migrations
-backend/app/runtime.py     run loop, delegation fan-out, synthesis fan-in, live events
+backend/app/engine.py      LangGraph: agent graph, mission graph, checkpointer
+backend/app/runtime.py     entry points into the graphs, live events, task rows, judging
 backend/app/router.py      heuristic and learned difficulty routers
 backend/app/tools.py       tool registry: optional, knowledge, collaboration
 backend/app/rag.py         knowledge boxes and access-filtered retrieval
-backend/app/llm.py         OpenRouter calls through LiteLLM, per-user credentials
+backend/app/llm.py         OpenRouter via LangChain ChatOpenAI, per-user credentials, cost
 backend/app/security.py    Clerk token verification, API-key encryption
 backend/app/telemetry.py   Langfuse wrapper
 backend/evals/             eval suites, router benchmark

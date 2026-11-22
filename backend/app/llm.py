@@ -1,19 +1,22 @@
-"""Model access: every call goes to OpenRouter through LiteLLM, using the calling user's own key.
+"""Model access: every call goes to OpenRouter, using the calling user's own key.
 
-Messages and tools use the OpenAI chat format. Model ids are OpenRouter slugs such as
-"anthropic/claude-sonnet-5.5" or "openai/gpt-5.6-terra".
+The chat client is LangChain's ChatOpenAI pointed at OpenRouter's OpenAI-compatible endpoint, so the
+agent graphs (engine.py) get standard LangChain messages, tool calling and Langfuse callbacks.
+Model ids are OpenRouter slugs such as "anthropic/claude-sonnet-5.5" or "openai/gpt-5.6-terra".
 """
-import json
+import time
 from dataclasses import dataclass
 
 import httpx
-import litellm
+import openai
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, convert_to_messages
+from langchain_openai import ChatOpenAI
 
-from . import security, telemetry
+from . import security
 from .config import TIERS, settings
 from .db import User, session
 
-litellm.drop_params = True  # ignore params a given model does not support instead of erroring
 OPENROUTER = "https://openrouter.ai/api/v1"
 
 
@@ -49,39 +52,54 @@ async def check_key(key: str) -> bool:
     return resp.status_code == 200
 
 
-async def complete(key: str, model: str, messages: list[dict], tools: list[dict] | None = None, name: str = "llm") -> dict:
-    """One LLM turn. Returns {content, tool_calls: [{id, name, arguments}], raw, usage}.
+def chat_model(key: str, model: str) -> BaseChatModel:
+    """The chat model for one run. Tests replace this function with a scripted model."""
+    return ChatOpenAI(
+        model=model, api_key=key, base_url=OPENROUTER, max_tokens=8000, max_retries=2, timeout=300,
+        # Ask OpenRouter to report what the call cost, so spend is exact rather than estimated.
+        extra_body={"usage": {"include": True}},
+        default_headers={"X-Title": "Atrium"},
+    )
 
-    `raw` is the assistant message to append to history unchanged: it carries provider-specific
-    fields (such as reasoning blocks) that must be replayed on the next turn of a tool loop.
-    `usage` is {input, output, cost} with cost in USD as billed by OpenRouter.
-    """
-    with telemetry.observation(name, as_type="generation", model=model, input=messages) as gen:
-        resp = await litellm.acompletion(
-            model=f"openrouter/{model}", api_key=key, messages=messages, tools=tools or None,
-            max_tokens=8000, num_retries=2,
-        )
-        msg = resp.choices[0].message
-        calls = []
-        for tc in msg.tool_calls or []:
-            try:
-                args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {"_invalid_json": tc.function.arguments}
-            calls.append({"id": tc.id, "name": tc.function.name, "arguments": args})
 
-        u = getattr(resp, "usage", None)
-        usage = {"input": getattr(u, "prompt_tokens", 0) or 0, "output": getattr(u, "completion_tokens", 0) or 0,
-                 "cost": getattr(u, "cost", None)}
-        if usage["cost"] is None:  # OpenRouter did not report it: fall back to LiteLLM's price map
-            try:
-                usage["cost"] = litellm.completion_cost(completion_response=resp)
-            except Exception:
-                usage["cost"] = 0.0
-        raw = msg.model_dump(exclude_none=True)
-        gen.update(output=raw, usage_details={"input": usage["input"], "output": usage["output"]},
-                   cost_details={"total": float(usage["cost"])})
-        return {"content": msg.content or "", "tool_calls": calls, "raw": raw, "usage": usage}
+# ------------------------------ prices and usage ------------------------------
+
+_prices: dict = {"at": 0.0, "models": {}}
+
+
+async def models() -> dict[str, dict]:
+    """OpenRouter's public model list with per-token prices, cached for an hour."""
+    if time.time() - _prices["at"] > 3600:
+        async with httpx.AsyncClient(timeout=20) as client:
+            data = (await client.get(f"{OPENROUTER}/models")).json()["data"]
+        _prices["models"] = {m["id"]: m for m in data}
+        _prices["at"] = time.time()
+    return _prices["models"]
+
+
+def usage_of(message: AIMessage, model: str) -> dict:
+    """{input, output, cost} for one model response. Cost is what OpenRouter billed, or (if it did not
+    say) tokens times the model's listed price."""
+    meta = message.usage_metadata or {}
+    tin, tout = meta.get("input_tokens", 0), meta.get("output_tokens", 0)
+    cost = (message.response_metadata.get("token_usage") or {}).get("cost")
+    if cost is None:
+        price = (_prices["models"].get(model) or {}).get("pricing") or {}
+        cost = tin * float(price.get("prompt", 0)) + tout * float(price.get("completion", 0))
+    return {"input": tin, "output": tout, "cost": float(cost)}
+
+
+async def complete(key: str, model: str, messages: list[dict], name: str = "llm") -> dict:
+    """One plain completion with no tools (the judge and the router benchmark). Returns {content, usage}."""
+    out = await chat_model(key, model).ainvoke(convert_to_messages(messages), config={"run_name": name})
+    return {"content": text_of(out), "usage": usage_of(out, model)}
+
+
+def text_of(message: AIMessage) -> str:
+    """The text of a reply. Some providers return content as a list of blocks rather than a string."""
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(b.get("text", "") for b in message.content if isinstance(b, dict) and b.get("type") == "text")
 
 
 async def embed(key: str, texts: list[str]) -> list[list[float]]:
@@ -95,17 +113,28 @@ async def embed(key: str, texts: list[str]) -> list[list[float]]:
     return out
 
 
-def friendly_error(e: Exception) -> str:
+# ------------------------------ errors ------------------------------
+
+def is_transient(e: Exception) -> bool:
+    """Worth retrying automatically: the network, a timeout, a rate limit or a provider outage.
+    Not worth it: a bad key, no credit, an unknown model. Those need the user to act."""
+    if isinstance(e, (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError)):
+        return True
+    return isinstance(e, openai.RateLimitError) and "credit" not in str(e).lower()
+
+
+def friendly_error(e: BaseException) -> str:
     """Turn provider errors into something a user can act on."""
     if isinstance(e, MissingKey):
         return str(e)
-    if isinstance(e, litellm.AuthenticationError):
+    if isinstance(e, openai.AuthenticationError):
         return "OpenRouter rejected your API key. Check it in Settings."
-    if "402" in str(e) or "credits" in str(e).lower():
+    status = getattr(e, "status_code", None)
+    if status == 402 or "credit" in str(e).lower():
         return ("Your OpenRouter key does not have enough credit for this request. Add credits at "
                 "openrouter.ai/credits, then press Retry on the failed task (or ask to try again).")
-    if isinstance(e, litellm.RateLimitError):
-        return "OpenRouter rate-limited this request, or the key is out of credit. Try again shortly."
-    if isinstance(e, litellm.NotFoundError):
+    if isinstance(e, openai.RateLimitError):
+        return "OpenRouter rate-limited this request. Try again shortly."
+    if isinstance(e, openai.NotFoundError):
         return "That model id was not found on OpenRouter. Check the model tiers in Settings."
     return f"Something went wrong: {type(e).__name__}: {str(e)[:300]}"
