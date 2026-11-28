@@ -9,7 +9,7 @@ import os
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Column, LargeBinary
+from sqlalchemy import JSON, Boolean, Column, LargeBinary, false
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
@@ -81,6 +81,24 @@ class McpServer(SQLModel, table=True):
     headers: str = ""               # encrypted JSON of auth headers (security.encrypt); never sent to the client
     header_names: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     catalog_id: str | None = None   # set when added from the shelf
+    # Pause the mission and ask the user before any of this server's tools runs (see engine.call_tools).
+    require_approval: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, server_default=false()))
+    created_at: datetime = Field(default_factory=now)
+
+
+class Approval(SQLModel, table=True):
+    """A tool call waiting for the user's yes or no. The id is LangGraph's interrupt id, which is what
+    resuming the paused mission needs."""
+    id: str = Field(primary_key=True)
+    user_id: str = Field(index=True)
+    room_id: str = Field(index=True)
+    mission_id: str
+    task_id: str | None = None
+    agent_id: str
+    tool: str
+    args: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    status: str = "pending"         # pending | approved | rejected
+    note: str = ""                  # optional reason from the user, passed to the agent
     created_at: datetime = Field(default_factory=now)
 
 

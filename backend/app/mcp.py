@@ -103,7 +103,7 @@ def wrap(server: McpServer, tool: BaseTool) -> Tool:
         return _as_text(await tool.ainvoke(args))
 
     return Tool(name=name, description=spec["function"].get("description", ""), params={}, required=[],
-                fn=call, raw_spec=spec)
+                fn=call, raw_spec=spec, needs_approval=server.require_approval)
 
 
 def servers_for(agent_id: str) -> list[McpServer]:

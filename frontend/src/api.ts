@@ -64,15 +64,17 @@ export interface StatRow { key: string; runs: number; judged: number; avg_score:
 export interface RouterStats { by_tier: StatRow[]; by_router: StatRow[]; trained_tiers: Record<string, number>; usable: boolean; min_samples: number }
 export interface TrainResult { samples: number; tiers_trained: string[]; usable: boolean }
 
-export interface McpServer { id: string; name: string; url: string; catalog_id: string | null; header_names: string[] }
+export interface McpServer { id: string; name: string; url: string; catalog_id: string | null; header_names: string[]; require_approval: boolean }
+export interface Approval { id: string; agent_id: string; tool: string; args: Record<string, unknown>; task_id: string | null; created_at: string }
 export interface ShelfItem { id: string; name: string; url: string; description: string; docs: string }
 
-export interface State { room: RoomInfo; agents: Agent[]; boxes: Box[]; mcp_servers: McpServer[]; tasks: Task[]; messages: Message[]; settings: Settings; config: Config }
+export interface State { room: RoomInfo; agents: Agent[]; boxes: Box[]; mcp_servers: McpServer[]; approvals: Approval[]; tasks: Task[]; messages: Message[]; settings: Settings; config: Config }
 
 export type Event =
   | { type: "state"; agent_id: string; state: AgentState; detail: string; peer: string | null }
   | { type: "message"; message: Message }
-  | { type: "task"; task: Task };
+  | { type: "task"; task: Task }
+  | { type: "refresh" };
 
 /** Returns the Clerk session token, or null in local dev-auth mode. Set once at startup. */
 let getToken: () => Promise<string | null> = async () => null;
@@ -126,6 +128,8 @@ export const api = {
     req<McpServer & { tools: string[] }>("POST", "/mcp", data),
   testMcp: (id: string) => req<{ tools: { name: string; description: string }[] }>("POST", `/mcp/${id}/test`),
   deleteMcp: (id: string) => req("DELETE", `/mcp/${id}`),
+  setMcpApproval: (id: string, require_approval: boolean) => req<McpServer>("PATCH", `/mcp/${id}`, { require_approval }),
+  decide: (id: string, approve: boolean, note = "") => req("POST", `/approvals/${id}`, { approve, note }),
 };
 
 /** Live event stream; reconnects on drop (with a fresh token) and calls onOpen so the caller can resync. */

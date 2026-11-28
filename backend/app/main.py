@@ -15,7 +15,7 @@ from sqlmodel import delete, select
 
 from . import engine, llm, mcp, rag, router, security, storage, telemetry
 from .config import TIERS, settings
-from .db import (Agent, AgentBox, AgentMcp, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
+from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
                  ensure_user, init_db, orchestrator, session)
 from .runtime import runtime
@@ -90,6 +90,15 @@ class ChatIn(BaseModel):
     room_id: str | None = None   # with no agent_id: talk to this room's orchestrator
     agent_id: str | None = None
     content: str
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+    note: str = ""
+
+
+class McpPatch(BaseModel):
+    require_approval: bool
 
 
 class FeedbackIn(BaseModel):
@@ -183,7 +192,7 @@ def delete_room(room_id: str, user: str = Depends(current_user)):
         agent_ids = s.exec(select(Agent.id).where(Agent.room_id == room_id)).all()
         s.exec(delete(AgentBox).where(AgentBox.agent_id.in_(agent_ids)))
         s.exec(delete(AgentMcp).where(AgentMcp.agent_id.in_(agent_ids)))
-        for model in (Message, Task, Agent):
+        for model in (Message, Task, Approval, Agent):
             s.exec(delete(model).where(model.room_id == room_id))
         s.delete(s.get(Room, room_id))
         s.commit()
@@ -200,6 +209,8 @@ def state(room_id: str | None = None, user: str = Depends(current_user)):
         links = s.exec(select(AgentBox).where(AgentBox.agent_id.in_([a.id for a in agents]))).all()
         grants = s.exec(select(AgentMcp).where(AgentMcp.agent_id.in_([a.id for a in agents]))).all()
         servers = s.exec(select(McpServer).where(McpServer.user_id == user).order_by(McpServer.created_at)).all()
+        approvals = s.exec(select(Approval).where(Approval.room_id == room.id, Approval.status == "pending")
+                           .order_by(Approval.created_at)).all()
         tasks = s.exec(select(Task).where(Task.room_id == room.id).order_by(Task.created_at.desc()).limit(100)).all()
         msgs = s.exec(select(Message).where(Message.room_id == room.id).order_by(Message.created_at.desc()).limit(200)).all()
         me = s.get(User, user)
@@ -210,6 +221,7 @@ def state(room_id: str | None = None, user: str = Depends(current_user)):
                     "box_ids": [l.box_id for l in links if l.agent_id == a.id],
                     "mcp_ids": [g.server_id for g in grants if g.agent_id == a.id]} for a in agents],
         "mcp_servers": [_server_view(x) for x in servers],
+        "approvals": [a.model_dump(mode="json") for a in approvals],
         "boxes": [{**b.model_dump(), "documents": [d.model_dump(mode="json") for d in docs if d.box_id == b.id]} for b in boxes],
         "tasks": [t.model_dump(mode="json") for t in tasks],
         "messages": [m.model_dump(mode="json") for m in reversed(msgs)],
@@ -336,7 +348,7 @@ def mcp_servers(user: str = Depends(current_user)):
 def _server_view(server: McpServer) -> dict:
     """Header values (API keys) never leave the server; only their names are shown."""
     return {"id": server.id, "name": server.name, "url": server.url, "catalog_id": server.catalog_id,
-            "header_names": server.header_names}
+            "header_names": server.header_names, "require_approval": server.require_approval}
 
 
 @app.post("/api/mcp")
@@ -354,7 +366,9 @@ async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
             raise HTTPException(422, "name is required")
     headers = {k.strip(): v.strip() for k, v in (data.headers or {}).items() if k.strip() and v.strip()}
     try:
+        # Shelf servers only read (search); anything added by URL might act, so it asks first by default.
         server = McpServer(user_id=user, name=name, url=mcp.check_url(url), catalog_id=data.catalog_id,
+                           require_approval=not data.catalog_id,
                            headers=security.encrypt(json.dumps(headers)) if headers else "", header_names=sorted(headers))
         tools = await mcp.fetch_tools(server, fresh=True)
     except mcp.McpError as e:
@@ -363,6 +377,26 @@ async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
         s.add(server)
         s.commit()
     return {**_server_view(server), "tools": [t.name for t in tools]}
+
+
+@app.patch("/api/mcp/{server_id}")
+def update_mcp_server(server_id: str, data: McpPatch, user: str = Depends(current_user)):
+    server = owned(McpServer, server_id, user)
+    server.require_approval = data.require_approval
+    with session() as s:
+        s.merge(server)
+        s.commit()
+    mcp.forget(server_id)  # cached tools carry the old setting
+    return _server_view(server)
+
+
+@app.post("/api/approvals/{approval_id}")
+async def decide_approval(approval_id: str, data: DecisionIn, user: str = Depends(current_user)):
+    approval = owned(Approval, approval_id, user)
+    if approval.status != "pending":
+        raise HTTPException(422, f"already {approval.status}")
+    runtime.decide(approval, data.approve, data.note.strip())
+    return {"ok": True}
 
 
 @app.post("/api/mcp/{server_id}/test")

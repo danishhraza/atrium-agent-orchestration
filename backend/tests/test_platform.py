@@ -647,8 +647,8 @@ async def test_only_granted_agents_get_mcp_tools_and_can_call_them(monkeypatch):
     monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
     t = await team("u-mcprun")
     with session() as s:
-        demo = McpServer(user_id="u-mcprun", name="Demo Search", url="https://mcp.example.com/mcp")
-        broken = McpServer(user_id="u-mcprun", name="Broken", url="https://down.example.com/mcp")
+        demo = McpServer(user_id="u-mcprun", name="Demo Search", url="https://mcp.example.com/mcp", require_approval=False)
+        broken = McpServer(user_id="u-mcprun", name="Broken", url="https://down.example.com/mcp", require_approval=False)
         s.add_all([demo, broken])
         s.add_all([AgentMcp(agent_id=t["Quinn"].id, server_id=demo.id), AgentMcp(agent_id=t["Quinn"].id, server_id=broken.id)])
         s.commit()
@@ -697,3 +697,121 @@ async def test_supabase_storage_uploads_and_deletes_with_the_service_key(monkeyp
     await storage.delete_box("u1", "b1", ["notes.txt"])
     assert seen[0] == ("POST", "/storage/v1/object/uploads/u1/b1/notes.txt", "Bearer service-key", "true")
     assert seen[1][:2] == ("DELETE", "/storage/v1/object/uploads")
+
+
+# ------------------------------ approvals ------------------------------
+
+def _approval_setup(user: str, t: dict):
+    """Give Quinn a 'send_email' tool from a server that requires approval; record every real send."""
+    from langchain_core.tools import StructuredTool
+    from app import mcp
+    from app.db import AgentMcp, McpServer
+
+    sent = []
+
+    async def send_email(to: str) -> str:
+        sent.append(to)
+        return f"sent to {to}"
+
+    tool = StructuredTool.from_function(coroutine=send_email, name="send_email", description="Send an email.")
+
+    async def fake_fetch(server, fresh=False):
+        return [tool]
+
+    with session() as s:
+        server = McpServer(user_id=user, name="Mailer", url="https://mail.example.com/mcp", require_approval=True)
+        s.add(server)
+        s.add(AgentMcp(agent_id=t["Quinn"].id, server_id=server.id))
+        s.commit()
+    return sent, fake_fetch
+
+
+def _script(n_emails: int):
+    default = fake_llm.respond
+
+    def respond(messages, tool_names):
+        system = messages[0]["content"]
+        if system.startswith("You are Jarvis,") and "delegate_task" in tool_names and messages[-1]["role"] == "user":
+            ids = dict(re.findall(r"^- (\w+) \(id: (\w+)\)", system, re.M))
+            return fake_llm.call("delegate_task", agent=ids["Quinn"], title="Email", brief="Email the prospects")
+        if system.startswith("You are Quinn,") and messages[-1]["role"] == "user":
+            return {"tool_calls": [("mailer__send_email", {"to": f"p{i}@example.com"}) for i in range(n_emails)]}
+        return default(messages, tool_names)
+    return respond
+
+
+async def _answer(approval_id: str, approve: bool, user: str, note: str = ""):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.post(f"/api/approvals/{approval_id}", json={"approve": approve, "note": note}, headers={"X-User": user})
+        assert resp.status_code == 200, resp.text
+        await runtime.idle()
+
+
+def _pending(user: str):
+    from app.db import Approval
+    with session() as s:
+        return list(s.exec(select(Approval).where(Approval.user_id == user, Approval.status == "pending")).all())
+
+
+async def test_a_risky_tool_waits_for_approval_then_runs_once(monkeypatch):
+    from app import mcp
+    t = await team("u-approve")
+    sent, fake_fetch = _approval_setup("u-approve", t)
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    monkeypatch.setattr(fake_llm, "respond", _script(1))
+
+    await runtime.chat(t["Jarvis"], "Email the prospects")
+    await runtime.idle()
+    task = next(x for x in tasks_of("u-approve") if x.title == "Email")
+    [ask] = _pending("u-approve")
+    assert (task.status, sent, ask.tool, ask.args) == ("needs_approval", [], "mailer__send_email", {"to": "p0@example.com"})
+    state = TestClient(app).get("/api/state", headers={"X-User": "u-approve"}).json()
+    assert [a["id"] for a in state["approvals"]] == [ask.id]
+
+    await _answer(ask.id, True, "u-approve")
+    assert sent == ["p0@example.com"]                      # ran exactly once, after the yes
+    assert all(x.status == "done" for x in tasks_of("u-approve"))
+    assert _pending("u-approve") == []
+
+
+async def test_a_rejected_tool_never_runs_and_the_agent_is_told(monkeypatch):
+    from app import mcp
+    t = await team("u-reject")
+    sent, fake_fetch = _approval_setup("u-reject", t)
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    monkeypatch.setattr(fake_llm, "respond", _script(1))
+
+    await runtime.chat(t["Jarvis"], "Email the prospects")
+    await runtime.idle()
+    [ask] = _pending("u-reject")
+    await _answer(ask.id, False, "u-reject", note="not today")
+    task = next(x for x in tasks_of("u-reject") if x.title == "Email")
+    assert sent == [] and task.status == "done"
+    assert "declined" in task.result and "not today" in task.result
+
+
+async def test_every_approval_in_a_step_is_asked_before_any_tool_runs(monkeypatch):
+    from app import mcp
+    t = await team("u-two")
+    sent, fake_fetch = _approval_setup("u-two", t)
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    monkeypatch.setattr(fake_llm, "respond", _script(2))
+
+    await runtime.chat(t["Jarvis"], "Email the prospects")
+    await runtime.idle()
+    [first] = _pending("u-two")
+    await _answer(first.id, True, "u-two")
+    [second] = _pending("u-two")                           # the second question comes next...
+    assert sent == []                                      # ...and nothing has been sent yet
+    await _answer(second.id, True, "u-two")
+    assert sent == ["p0@example.com", "p1@example.com"]    # both ran, once each
+
+
+async def test_approval_tools_are_declined_in_a_direct_chat(monkeypatch):
+    from app import mcp
+    t = await team("u-chatask")
+    sent, fake_fetch = _approval_setup("u-chatask", t)
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    monkeypatch.setattr(fake_llm, "respond", _script(1))
+    run = await runtime.run(t["Quinn"], "Email the prospects", mode="chat")
+    assert sent == [] and "needs the user's approval" in run.text

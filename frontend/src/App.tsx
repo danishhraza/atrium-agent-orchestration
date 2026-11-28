@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
-  api, connect, type Agent, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
+  api, connect, type Agent, type Approval, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
   type RouterStats, type Settings, type ShelfItem, type StatRow, type Task,
 } from "./api";
 import Markdown from "./Markdown";
@@ -73,6 +73,7 @@ export default function App({ account }: { account: ReactNode }) {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [boxes, setBoxes] = useState<Box[]>([]);
   const [servers, setServers] = useState<McpServer[]>([]);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -101,7 +102,7 @@ export default function App({ account }: { account: ReactNode }) {
       rememberRoom(s.room.id);
       setRoom(s.room);
       api.rooms().then(setRooms).catch(() => {});
-      setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setTasks(s.tasks); setMessages(s.messages);
+      setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setApprovals(s.approvals); setTasks(s.tasks); setMessages(s.messages);
       setSettings(s.settings); setConfig(s.config);
       setSelected((cur) => (cur && s.agents.some((a) => a.id === cur) ? cur : s.agents.find((a) => a.is_orchestrator)?.id ?? null));
       setError("");
@@ -110,10 +111,15 @@ export default function App({ account }: { account: ReactNode }) {
     }
   }, []);
 
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
   useEffect(() => {
     const onEvent = (e: Event) => {
       if (e.type === "state") {
         setAgents((list) => list.map((a) => (a.id === e.agent_id ? { ...a, state: e.state, detail: e.detail, peer: e.peer } : a)));
+      } else if (e.type === "refresh") {
+        refreshRef.current();
       } else if (e.type === "task") {
         if (e.task.room_id === roomId.current) setTasks((list) => upsert(list, e.task));
       } else {
@@ -168,6 +174,7 @@ export default function App({ account }: { account: ReactNode }) {
           <button className="primary" onClick={() => setShowSettings(true)}>Add key</button>
         </div>
       )}
+      <Approvals items={approvals} name={name} run={run} />
       {error && <div className="hud banner bad" onClick={() => setError("")} role="alert">{error} <small>(click to dismiss)</small></div>}
 
       <aside className="hud panel">
@@ -187,6 +194,27 @@ export default function App({ account }: { account: ReactNode }) {
                      tiers={settings.tiers} onClose={() => setEditing(null)} run={run} />
       )}
       {showSettings && settings && <SettingsModal settings={settings} servers={servers} onClose={() => setShowSettings(false)} run={run} />}
+    </div>
+  );
+}
+
+function Approvals({ items, name, run }: { items: Approval[]; name: (id: string) => string; run: Run }) {
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  if (items.length === 0) return null;
+  return (
+    <div className="hud approvals" role="region" aria-label="Approvals needed">
+      {items.map((a) => (
+        <div key={a.id} className="approval">
+          <div><b>{name(a.agent_id)}</b> wants to use <code>{a.tool}</code></div>
+          <pre>{JSON.stringify(a.args, null, 2)}</pre>
+          <div className="row">
+            <input placeholder="Note for the agent (optional)" value={notes[a.id] ?? ""}
+                   onChange={(e) => setNotes({ ...notes, [a.id]: e.target.value })} aria-label="Note for the agent" />
+            <button className="danger" onClick={() => run(() => api.decide(a.id, false, notes[a.id] ?? ""))}>Reject</button>
+            <button className="primary" onClick={() => run(() => api.decide(a.id, true, notes[a.id] ?? ""))}>Approve</button>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
@@ -464,6 +492,9 @@ function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
       {servers.map((s) => (
         <div key={s.id} className="row">
           <span className="grow"><b>{s.name}</b> <small>{s.url}{s.header_names.length > 0 && ` · ${s.header_names.join(", ")} set`}</small></span>
+          <label className="check" title="Pause the mission and ask you before any of this server's tools runs">
+            <input type="checkbox" checked={s.require_approval} onChange={(e) => run(() => api.setMcpApproval(s.id, e.target.checked))} />ask first
+          </label>
           <button onClick={() => test(s)}>Test</button>
           <button className="danger" onClick={() => confirm(`Remove ${s.name}? Agents lose its tools.`) && run(() => api.deleteMcp(s.id))}>Remove</button>
         </div>

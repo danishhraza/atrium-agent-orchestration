@@ -36,9 +36,11 @@ from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.config import get_config
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph import END, START, StateGraph, add_messages
 from langgraph.runtime import Runtime
-from langgraph.types import RetryPolicy, Send
+from langgraph.types import RetryPolicy, Send, interrupt
 
 from . import llm, telemetry
 from .config import settings
@@ -146,22 +148,65 @@ async def call_model(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
     return {"messages": [reply], "steps": state.get("steps", 0) + 1, "usage": llm.usage_of(reply, rc.model)}
 
 
+def can_pause() -> bool:
+    """True inside a checkpointed run (a mission), where interrupt() can pause and later resume."""
+    try:
+        return bool(get_config().get("configurable", {}).get(CONFIG_KEY_CHECKPOINTER))
+    except RuntimeError:
+        return False
+
+
+NOT_PAUSABLE = ("This tool needs the user's approval, and approval can only be given for work running as a "
+                "task. Tell the user what you wanted to do; they can ask for it as a task to approve it.")
+
+
+def ask_approvals(rc: "AgentContext", calls: list[dict]) -> dict[str, dict]:
+    """Ask the user about every call that needs approval, BEFORE any tool in this step runs.
+
+    interrupt() pauses the mission; when the user answers, this step restarts from the top and each
+    interrupt() returns the user's answer instead of pausing. Asking first means a tool that already ran
+    is never run a second time on that restart.
+    """
+    decisions = {}
+    for call in calls:
+        tool = rc.tools.get(call["name"])
+        if not (tool and tool.needs_approval):
+            continue
+        if not can_pause():
+            decisions[call["id"]] = {"approve": False, "note": NOT_PAUSABLE}
+            continue
+        ctx = rc.ctx
+        decisions[call["id"]] = interrupt({
+            "tool": call["name"], "args": call["args"], "agent_id": ctx.agent.id,
+            "task_id": ctx.task.id if ctx.task else None,
+        }) or {}
+    return decisions
+
+
 async def call_tools(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
     """Run every tool the model asked for. Tool errors go back to the model as text so it can recover."""
     rc = runtime.context
+    calls = state["messages"][-1].tool_calls
+    decisions = ask_approvals(rc, calls)
     ctx = rc.ctx
     ctx.spawned, ctx.handed_off = list(state.get("spawned") or []), False
     before = len(ctx.spawned)
     ctx.usage = {"input": 0, "output": 0, "cost": 0.0}
     results = []
-    for call in state["messages"][-1].tool_calls:
+    for call in calls:
         rc.rt.set_state(ctx.agent, "tool", call["name"])
         tool = rc.tools.get(call["name"])
+        decision = decisions.get(call["id"])
         with telemetry.observation(call["name"], as_type="tool", input=call["args"]) as obs:
-            try:
-                out = await tool.fn(ctx, **call["args"]) if tool else f"Error: there is no tool called {call['name']}."
-            except Exception as e:
-                out = f"Error: {type(e).__name__}: {e}"
+            if decision is not None and not decision.get("approve"):
+                out = decision.get("note") or "The user declined this action."
+                if not out.startswith("This tool needs"):
+                    out = f"The user declined this action. Their note: {out}" if decision.get("note") else out
+            else:
+                try:
+                    out = await tool.fn(ctx, **call["args"]) if tool else f"Error: there is no tool called {call['name']}."
+                except Exception as e:
+                    out = f"Error: {type(e).__name__}: {e}"
             obs.update(output=out)
         results.append(ToolMessage(content=out, tool_call_id=call["id"], name=call["name"]))
     return {"messages": results, "spawned": ctx.spawned[before:], "handed_off": ctx.handed_off, "usage": ctx.usage}

@@ -18,11 +18,13 @@ from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage, convert_to_messages
 from langgraph.config import get_config
+from langgraph.errors import GraphBubbleUp
+from langgraph.types import Command
 from sqlmodel import or_, select
 
 from . import engine, llm, mcp, rag, router, telemetry
 from .config import settings
-from .db import Agent, Message, RunLog, Task, new_id, now, session
+from .db import Agent, Approval, Message, RunLog, Task, new_id, now, session
 from .judge import judge
 from .tools import Ctx, tools_for
 
@@ -70,6 +72,7 @@ class Runtime:
         self.states: dict[str, dict] = {}            # agent_id -> {state, detail, peer}
         self.active: dict[str, int] = {}             # agent_id -> runs in flight
         self.locks: dict[str, asyncio.Lock] = {}     # one task at a time per agent
+        self.mission_locks: dict[str, asyncio.Lock] = {}  # one graph run at a time per mission thread
         self.sockets: dict[str, set] = {}            # user_id -> websockets
         self.bg: set[asyncio.Task] = set()
 
@@ -262,17 +265,59 @@ class Runtime:
 
     # ------------------------------ missions ------------------------------
 
-    async def drive(self, mission_id: str, start: dict | None) -> None:
-        """Run (start=initial state) or resume (start=None) a mission graph until it ends or fails.
+    async def drive(self, mission_id: str, start: dict | Command | None) -> None:
+        """Run (start=initial state), resume (start=None) or answer an approval (start=Command(resume=...))
+        on a mission graph until it ends, fails, or stops to ask the user something.
 
         On failure the graph is left paused at its last checkpoint: work that finished stays finished,
         and retry() resumes from exactly there.
         """
         graph = engine.mission_graph()
-        try:
-            await graph.ainvoke(start, engine.mission_config(mission_id), context=engine.MissionContext(rt=self))
-        except Exception as e:
-            self._paused(mission_id, e)
+        async with self.mission_locks.setdefault(mission_id, asyncio.Lock()):
+            try:
+                result = await graph.ainvoke(start, engine.mission_config(mission_id), context=engine.MissionContext(rt=self))
+            except Exception as e:
+                self._paused(mission_id, e)
+                return
+        asks = result.get("__interrupt__") if isinstance(result, dict) else None
+        if asks:
+            self._ask(mission_id, asks)
+
+    def _ask(self, mission_id: str, interrupts) -> None:
+        """The mission stopped for approvals: record each one (once) and tell the user."""
+        with session() as s:
+            mission = s.get(Task, mission_id)
+            known = set(s.exec(select(Approval.id).where(Approval.mission_id == mission_id)).all())
+            names = {a.id: a.name for a in s.exec(select(Agent).where(Agent.room_id == mission.room_id)).all()}
+        for i in interrupts:
+            v = i.value or {}
+            if i.id in known:
+                continue
+            with session() as s:
+                s.add(Approval(id=i.id, user_id=mission.user_id, room_id=mission.room_id, mission_id=mission_id,
+                               task_id=v.get("task_id"), agent_id=v.get("agent_id", ""), tool=v.get("tool", "?"),
+                               args=v.get("args") or {}))
+                s.commit()
+            who = names.get(v.get("agent_id"), "An agent")
+            self.say(mission, mission.assignee_id, "user", "approval",
+                     f"**Approval needed:** {who} wants to use `{v.get('tool')}`. Approve or reject it at the top of the screen.",
+                     task_id=v.get("task_id"))
+        self.publish(mission.user_id, {"type": "refresh"})
+
+    def decide(self, approval: Approval, approve: bool, note: str = "") -> None:
+        """The user answered: record it and resume the mission from where it stopped."""
+        approval.status, approval.note = ("approved" if approve else "rejected"), note
+        with session() as s:
+            s.merge(approval)
+            s.commit()
+        if approval.task_id:
+            with session() as s:
+                task = s.get(Task, approval.task_id)
+            if task and task.status == "needs_approval":
+                task.status = "in_progress"
+                self.save_task(task)
+        resume = Command(resume={approval.id: {"approve": approve, "note": note}})
+        self._bg(self.drive(approval.mission_id, resume), fresh_context=True)
 
     def _paused(self, mission_id: str, error: BaseException) -> None:
         with session() as s:
@@ -328,6 +373,10 @@ class Runtime:
             try:
                 run = await self.run(agent, self._task_prompt(task), mode="task", task=task,
                                      session_id=self._root_id(task))
+            except GraphBubbleUp:  # stopped to ask the user (an approval); not a failure
+                task.status = "needs_approval"
+                self.save_task(task)
+                raise
             except Exception as e:
                 task.status, task.result = "failed", llm.friendly_error(e)
                 self.save_task(task)
@@ -381,6 +430,8 @@ class Runtime:
         text = f"Original request:\n{parent.brief}\n\nResults from your team:\n\n{results}"
         try:
             run = await self.run(agent, text, mode="synthesize", task=parent, session_id=self._root_id(parent))
+        except GraphBubbleUp:
+            raise
         except Exception as e:
             parent.status, parent.result = "failed", llm.friendly_error(e)
             self.save_task(parent)
@@ -433,6 +484,7 @@ class Runtime:
         with session() as s:
             ids = s.exec(select(Task.id).where(Task.parent_id == None,  # noqa: E711
                                                Task.status.in_(["pending", "in_progress", "waiting"]))).all()
+        # A mission waiting on an approval resumes too: it stops again at the same question (recorded once).
         for mission_id in ids:
             self._bg(self._resume(mission_id), fresh_context=True)
         return len(ids)

@@ -48,6 +48,7 @@ class Tool:
     required: list[str]
     fn: Callable[..., Awaitable[str]]
     raw_spec: dict | None = None  # a ready-made OpenAI tool spec (MCP tools bring their own schema)
+    needs_approval: bool = False  # pause and ask the user before every call (see engine.call_tools)
 
     @property
     def spec(self) -> dict:

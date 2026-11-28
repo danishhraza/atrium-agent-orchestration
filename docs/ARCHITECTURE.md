@@ -129,6 +129,7 @@ autogenerate does not know how to backfill existing rows (see `0002_rooms.py` fo
 | `agentbox` | agent-to-box grant | `agent_id`, `box_id` | via agent and box |
 | `mcpserver` | MCP tool server the user added | name, URL, encrypted auth headers, header names, shelf id | `user_id` |
 | `agentmcp` | agent-to-server grant | `agent_id`, `server_id` | via agent and server |
+| `approval` | tool call waiting for a yes or no | interrupt id, mission, task, agent, tool, arguments, status, note | `user_id`, `room_id` |
 | `document` | uploaded file | filename, chunk count, `box_id` | `user_id` |
 | `chunk` | passage of a document | text, `embedding` (float32 bytes), `box_id`, `document_id` | via box |
 | `task` | unit of work | title, brief, status, assignee, creator, `parent_id`, result, handoffs, trace id | `user_id`, `room_id` |
@@ -239,8 +240,16 @@ boxes: you add servers to your account, then grant each agent the ones it may us
 - **Results** arrive as MCP content blocks; their text is passed to the model, truncated past 12,000
   characters.
 
-Still to come in this area: approval before tools that send or spend (LangGraph `interrupt()`), and
-per-user OAuth for servers like Gmail or Slack, which need a sign-in rather than a key.
+**Approvals.** Each server has an "ask first" switch (on by default for servers added by URL, off for
+the read-only search servers on the shelf). When an agent in a mission calls such a tool, the tools step
+calls LangGraph's `interrupt()`: the mission pauses at its checkpoint, the request is stored in the
+`approval` table, and it appears at the top of the screen with the tool's arguments and Approve /
+Reject. The answer resumes the mission with `Command(resume=...)`; a rejection (with an optional note)
+goes back to the agent as the tool's result. Two details matter:
+- A paused step restarts from its beginning when resumed, so the tools step asks for every approval
+  it needs before running any tool. A tool that already ran is never run twice.
+- Only checkpointed work can pause. In a direct chat with an agent, an approval-only tool is declined
+  with an explanation, and the agent tells you to ask for it as a task.
 
 ## Failure and resume
 
@@ -280,5 +289,4 @@ simulated restart.
   one click, instead of pasting its URL.
 - **Council mode**: fan the same question out to several agents on different models, have them
   critique each other, and let the orchestrator synthesize. The fan-out/fan-in machinery already exists.
-- **Human-in-the-loop approvals**: a task state `needs_approval` for risky tools (send email, spend money).
 - **Per-agent memory**: a private, writable knowledge box each agent appends its own notes to.
