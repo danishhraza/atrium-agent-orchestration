@@ -123,6 +123,11 @@ class Runtime:
         self.states[agent.id] = {"state": state, "detail": detail, "peer": peer}
         self.publish(agent.user_id, {"type": "state", "agent_id": agent.id, **self.states[agent.id]})
 
+    def stream(self, agent: Agent, text: str) -> None:
+        """A piece of a reply the agent is writing right now (token streaming). Not stored: the finished
+        reply arrives as a normal message."""
+        self.publish(agent.user_id, {"type": "delta", "agent_id": agent.id, "text": text})
+
     def say(self, room: Agent | Task, sender, recipient, kind, content, task_id=None, trace_id=None) -> Message:
         """Log a message. `room` is any agent or task in the room it belongs to."""
         user_id = room.user_id

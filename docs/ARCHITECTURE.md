@@ -190,6 +190,11 @@ checkpointer is Postgres in production (same database as the app; LangGraph crea
 the Postgres saver runs its queries in worker threads, because psycopg's async mode cannot run on the
 event loop uvicorn uses there.
 
+**Streaming.** The model step streams its reply (`astream`): each piece of text is pushed to the
+browser as a `delta` event while it is written, and the pieces are summed back into one complete
+message, with tool calls and token usage, for the graph state. The chat shows the reply growing, and
+the agent's speech bubble in the room shows its newest words.
+
 **The task table** is still where the UI reads tasks from: nodes write each task's status and result
 as they go. The graph's state is what drives execution; the rows are its readable mirror.
 

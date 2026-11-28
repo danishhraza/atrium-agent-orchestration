@@ -164,6 +164,8 @@ nav button.on { background: var(--violet); color: #fff; }
 .msg { background: var(--soft); padding: 8px 12px; border-radius: 16px 16px 16px 4px; margin: 0 36px 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.me { margin: 0 0 8px 36px; background: var(--yellow); border-radius: 16px 16px 4px 16px; }
 .msg.report { background: #dffbf1; border: 2px solid var(--green); }
+.msg.streaming { border: 2px dashed var(--line); }
+.msg.streaming .md > :last-child::after { content: "▍"; color: var(--violet); animation: blink .8s steps(2) infinite; }
 .msg.typing { color: var(--dim); font-style: italic; background: none; }
 /* Agent-written Markdown */
 .md { white-space: normal; overflow-wrap: anywhere; }

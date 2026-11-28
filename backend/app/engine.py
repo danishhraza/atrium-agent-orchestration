@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage, message_chunk_to_message
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_config
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
@@ -144,7 +144,17 @@ class AgentContext:
 async def call_model(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
     rc = runtime.context
     rc.rt.set_state(rc.ctx.agent, "thinking", rc.ctx.mode)
-    reply = await rc.chat.ainvoke(state["messages"])
+    # Stream the reply: each piece of text goes to the browser as it arrives, and the pieces are summed
+    # back into one complete message (tool calls and token usage included) for the graph state.
+    reply = None
+    async for piece in rc.chat.astream(state["messages"]):
+        reply = piece if reply is None else reply + piece
+        text = piece.content if isinstance(piece.content, str) else llm.text_of(piece)
+        if text:
+            rc.rt.stream(rc.ctx.agent, text)
+    if reply is None:
+        raise RuntimeError("The model returned an empty response.")
+    reply = message_chunk_to_message(reply)
     return {"messages": [reply], "steps": state.get("steps", 0) + 1, "usage": llm.usage_of(reply, rc.model)}
 
 

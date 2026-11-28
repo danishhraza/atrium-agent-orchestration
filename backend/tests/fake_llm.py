@@ -9,8 +9,8 @@ import re
 from typing import Any, ClassVar
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
 USAGE = {"input": 10, "output": 5, "cost": 0.001}
 
@@ -86,6 +86,22 @@ class FakeChat(BaseChatModel):
         else:
             msg = AIMessage(content=reply["content"], usage_metadata=meta, response_metadata={"token_usage": {"cost": USAGE["cost"]}})
         return ChatResult(generations=[ChatGeneration(message=msg)])
+
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        """Stream like a real model: text word by word, tool calls in one piece, token usage at the end."""
+        msg = (await self._agenerate(messages, stop, run_manager, **kwargs)).generations[0].message
+        if msg.tool_calls:
+            yield ChatGenerationChunk(message=AIMessageChunk(
+                content="", usage_metadata=msg.usage_metadata, response_metadata=msg.response_metadata,
+                tool_call_chunks=[{"name": tc["name"], "args": json.dumps(tc["args"]), "id": tc["id"], "index": i}
+                                  for i, tc in enumerate(msg.tool_calls)]))
+            return
+        for word in re.split(r"(\s+)", msg.content):
+            if word:
+                yield ChatGenerationChunk(message=AIMessageChunk(content=word))
+        yield ChatGenerationChunk(message=AIMessageChunk(content="", usage_metadata=msg.usage_metadata,
+                                                         response_metadata=msg.response_metadata))
 
 
 def chat_model(key: str, model: str) -> FakeChat:

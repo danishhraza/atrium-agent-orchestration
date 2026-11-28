@@ -83,6 +83,7 @@ export default function App({ account }: { account: ReactNode }) {
   const [editing, setEditing] = useState<Agent | "new" | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [bubbles, setBubbles] = useState<Record<string, string>>({});
+  const [streams, setStreams] = useState<Record<string, string>>({});  // reply text arriving token by token
   const [packets, setPackets] = useState<Packet[]>([]);
   const [error, setError] = useState("");
   const [rooms, setRooms] = useState<RoomInfo[]>([]);
@@ -118,6 +119,9 @@ export default function App({ account }: { account: ReactNode }) {
     const onEvent = (e: Event) => {
       if (e.type === "state") {
         setAgents((list) => list.map((a) => (a.id === e.agent_id ? { ...a, state: e.state, detail: e.detail, peer: e.peer } : a)));
+        if (e.state === "idle") setStreams((s) => ({ ...s, [e.agent_id]: "" }));
+      } else if (e.type === "delta") {
+        setStreams((s) => ({ ...s, [e.agent_id]: (s[e.agent_id] ?? "") + e.text }));
       } else if (e.type === "refresh") {
         refreshRef.current();
       } else if (e.type === "task") {
@@ -127,6 +131,7 @@ export default function App({ account }: { account: ReactNode }) {
         if (m.room_id !== roomId.current) return;  // events from your other rooms
         const snippet = m.content.slice(0, 90);
         setMessages((list) => upsert(list, m));
+        if (m.sender !== "user") setStreams((s) => ({ ...s, [m.sender]: "" }));  // the finished reply replaces the stream
         setPackets((list) => [...list, { id: m.id, from: m.sender, to: m.recipient, kind: m.kind }]);
         setTimeout(() => setPackets((list) => list.filter((p) => p.id !== m.id)), 1200);
         if (m.sender !== "user") {
@@ -154,7 +159,8 @@ export default function App({ account }: { account: ReactNode }) {
 
   return (
     <div className="app">
-      <Room agents={agents} bubbles={bubbles} packets={packets} tasks={tasks} selected={selected} openTasks={openTasks}
+      <Room agents={agents} packets={packets}
+            bubbles={Object.fromEntries(agents.map((a) => [a.id, streams[a.id] ? "…" + streams[a.id].slice(-80) : bubbles[a.id]]))} tasks={tasks} selected={selected} openTasks={openTasks}
             onSelect={(id) => { setSelected(id); setTab("chat"); }} onEdit={setEditing} />
 
       <header className="hud top">
@@ -183,7 +189,8 @@ export default function App({ account }: { account: ReactNode }) {
             <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t}</button>
           ))}
         </nav>
-        {tab === "chat" && current && <Chat agent={current} messages={messages} onError={setError} langfuse={!!config?.langfuse} />}
+        {tab === "chat" && current && <Chat agent={current} messages={messages} stream={streams[current.id] ?? ""}
+                                            onError={setError} langfuse={!!config?.langfuse} />}
         {tab === "tasks" && <Tasks tasks={tasks} name={name} run={run} />}
         {tab === "comms" && <Comms messages={messages} name={name} />}
         {tab === "knowledge" && <Knowledge boxes={boxes} agents={agents} run={run} />}
@@ -219,7 +226,9 @@ function Approvals({ items, name, run }: { items: Approval[]; name: (id: string)
   );
 }
 
-function Chat({ agent, messages, onError, langfuse }: { agent: Agent; messages: Message[]; onError: (e: string) => void; langfuse: boolean }) {
+function Chat({ agent, messages, stream, onError, langfuse }: {
+  agent: Agent; messages: Message[]; stream: string; onError: (e: string) => void; langfuse: boolean;
+}) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [rated, setRated] = useState<Record<string, number>>({});
@@ -227,7 +236,7 @@ function Chat({ agent, messages, onError, langfuse }: { agent: Agent; messages: 
   const thread = messages.filter((m) =>
     (m.sender === "user" && m.recipient === agent.id) || (m.sender === agent.id && m.recipient === "user"));
   // Braces matter: scrollIntoView returns a Promise in newer Chromium, and an effect must not return one.
-  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [thread.length, agent.id]);
+  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [thread.length, agent.id, stream.length]);
 
   const send = async () => {
     const content = text.trim();
@@ -264,7 +273,8 @@ function Chat({ agent, messages, onError, langfuse }: { agent: Agent; messages: 
             )}
           </div>
         ))}
-        {busy && <div className="msg typing">{agent.name} is working…</div>}
+        {stream ? <div className="msg streaming"><Markdown text={stream} /></div>
+          : busy && <div className="msg typing">{agent.name} is working…</div>}
         <div ref={end} />
       </div>
       <div className="compose">

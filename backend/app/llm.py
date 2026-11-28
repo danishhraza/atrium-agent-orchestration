@@ -56,6 +56,7 @@ def chat_model(key: str, model: str) -> BaseChatModel:
     """The chat model for one run. Tests replace this function with a scripted model."""
     return ChatOpenAI(
         model=model, api_key=key, base_url=OPENROUTER, max_tokens=8000, max_retries=2, timeout=300,
+        stream_usage=True,  # token counts on streamed replies (only on by default for OpenAI's own URL)
         # Ask OpenRouter to report what the call cost, so spend is exact rather than estimated.
         extra_body={"usage": {"include": True}},
         default_headers={"X-Title": "Atrium"},

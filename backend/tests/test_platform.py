@@ -865,3 +865,18 @@ async def test_no_more_rounds_once_the_cap_is_reached(monkeypatch):
     await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
     await runtime.idle()
     assert seen == [set()]  # the summary step had no tools at all
+
+
+# ------------------------------ streaming ------------------------------
+
+async def test_replies_stream_piece_by_piece_and_add_up_to_the_final_reply(monkeypatch):
+    t = await team("u-stream")
+    events = []
+    monkeypatch.setattr(runtime, "publish", lambda user_id, event: events.append(event))
+    monkeypatch.setattr(fake_llm, "respond", lambda m, tools: fake_llm.say("Growth costs **$79** per seat."))
+    run = await runtime.run(t["Quinn"], "price?", mode="chat")
+    deltas = [e["text"] for e in events if e["type"] == "delta" and e["agent_id"] == t["Quinn"].id]
+    assert len(deltas) > 3 and "".join(deltas) == run.text == "Growth costs **$79** per seat."
+    with session() as s:
+        log = s.exec(select(RunLog).where(RunLog.user_id == "u-stream")).one()
+    assert (log.input_tokens, log.output_tokens, log.cost) == (10, 5, 0.001)  # usage survives streaming

@@ -74,7 +74,8 @@ export type Event =
   | { type: "state"; agent_id: string; state: AgentState; detail: string; peer: string | null }
   | { type: "message"; message: Message }
   | { type: "task"; task: Task }
-  | { type: "refresh" };
+  | { type: "refresh" }
+  | { type: "delta"; agent_id: string; text: string };
 
 /** Returns the Clerk session token, or null in local dev-auth mode. Set once at startup. */
 let getToken: () => Promise<string | null> = async () => null;
