@@ -9,7 +9,7 @@ before) and then takes jobs as they arrive, a few at a time (ATRIUM_WORKER_CONCU
 import asyncio
 import signal
 
-from . import bus, engine, telemetry
+from . import bus, engine, ops, telemetry
 from .config import settings
 from .db import init_db
 from .runtime import runtime
@@ -29,6 +29,7 @@ async def serve(stop: asyncio.Event) -> None:
 async def main() -> None:
     if not settings.redis_url:
         raise SystemExit("ATRIUM_REDIS_URL is not set: without Redis the web process runs missions itself.")
+    ops.init_sentry("worker")
     init_db()
     await bus.connect(settings.redis_url)
     runtime.role = "worker"

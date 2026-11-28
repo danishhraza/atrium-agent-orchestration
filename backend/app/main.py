@@ -14,7 +14,8 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import bus, engine, llm, mcp, mcp_oauth, rag, router, security, storage, telemetry
+from . import bus, engine, llm, mcp, mcp_oauth, ops, rag, router, security, storage, telemetry
+from .ops import rate_limit
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
@@ -55,7 +56,23 @@ async def lifespan(app: FastAPI):
     telemetry.flush()
 
 
+ops.init_sentry("web")
 app = FastAPI(title="Atrium", lifespan=lifespan)
+
+
+@app.get("/api/health")
+async def health():
+    """For the host's health check: the database answers, and Redis too when it is configured."""
+    from sqlalchemy import text as sql
+
+    try:
+        with session() as s:
+            s.exec(sql("SELECT 1"))
+        if bus.enabled():
+            await bus.redis.ping()
+    except Exception as e:
+        raise HTTPException(503, f"unhealthy: {type(e).__name__}")
+    return {"ok": True, "mode": runtime.role}
 app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins.split(","), allow_methods=["*"], allow_headers=["*"])
 
 
@@ -301,7 +318,7 @@ async def delete_box(box_id: str, user: str = Depends(current_user)):
     return {"ok": True}
 
 
-@app.post("/api/boxes/{box_id}/files")
+@app.post("/api/boxes/{box_id}/files", dependencies=[Depends(rate_limit("upload", 30, 3600))])
 async def upload(box_id: str, file: UploadFile, user: str = Depends(current_user)):
     owned(Box, box_id, user)
     data = await file.read(MAX_UPLOAD + 1)
@@ -316,7 +333,7 @@ async def upload(box_id: str, file: UploadFile, user: str = Depends(current_user
         raise HTTPException(502, f"Embedding request to OpenRouter failed: {e}")
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", dependencies=[Depends(rate_limit("chat", lambda: settings.chat_per_minute, 60))])
 async def chat(data: ChatIn, user: str = Depends(current_user)):
     agent = owned(Agent, data.agent_id, user) if data.agent_id else orchestrator(room_of(data.room_id, user).id)
     return await runtime.chat(agent, data.content)
@@ -378,7 +395,7 @@ def _server_view(server: McpServer) -> dict:
 
 
 @app.post("/api/mcp")
-async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
+async def add_mcp_server(data: McpIn, user: str = Depends(current_user), _=Depends(rate_limit("mcp", 20, 3600))):
     """Add a server from the shelf (catalog_id) or by URL. It is connected to first, so a server that
     does not work is never saved."""
     if data.catalog_id:
@@ -412,7 +429,7 @@ async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
 
 
 @app.post("/api/mcp/{server_id}/connect")
-async def sign_in_mcp_server(server_id: str, user: str = Depends(current_user)):
+async def sign_in_mcp_server(server_id: str, user: str = Depends(current_user), _=Depends(rate_limit("oauth", 10, 600))):
     """Start the OAuth sign-in for a server. Returns the provider's sign-in URL for the browser to open."""
     server = owned(McpServer, server_id, user)
     if not server.oauth_status:
@@ -485,7 +502,7 @@ def public_config():
 
 
 @app.put("/api/settings")
-async def save_settings(data: SettingsIn, user: str = Depends(current_user)):
+async def save_settings(data: SettingsIn, user: str = Depends(current_user), _=Depends(rate_limit("settings", 30, 60))):
     fields = data.model_dump(exclude_unset=True)
     if fields.get("router_mode") and fields["router_mode"] not in ("heuristic", "learned"):
         raise HTTPException(422, "router_mode must be heuristic or learned")

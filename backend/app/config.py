@@ -25,7 +25,12 @@ class Settings(BaseSettings):
     public_url: str = "http://localhost:8000"
     # Split mode: with a Redis URL, the web process queues missions and worker processes run them.
     redis_url: str = ""
-    worker_concurrency: int = 4     # missions one worker runs at the same time  # where this app is reachable; OAuth providers redirect back here
+    worker_concurrency: int = 4     # missions one worker runs at the same time
+
+    # --- Production
+    sentry_dsn: str = ""            # report unhandled errors to Sentry (off when empty)
+    environment: str = "development"
+    chat_per_minute: int = 20       # per user  # where this app is reachable; OAuth providers redirect back here
 
     # --- Encryption key for user API keys at rest (Fernet). Required unless dev_auth is on.
     secret_key: str = ""

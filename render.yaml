@@ -1,0 +1,47 @@
+# Render Blueprint: New > Blueprint, pick this repository. Fill the "sync: false" values in the dashboard.
+# The worker (and Redis) are optional: without ATRIUM_REDIS_URL the web service runs missions itself,
+# and you can delete the worker service. Render's background workers are a paid plan.
+envVarGroups:
+  - name: atrium
+    envVars:
+      - key: ATRIUM_ENVIRONMENT
+        value: production
+      - key: ATRIUM_DATABASE_URL          # Supabase: the Session pooler connection string (IPv4)
+        sync: false
+      - key: ATRIUM_SECRET_KEY            # Fernet key; keep it stable
+        sync: false
+      - key: ATRIUM_CLERK_PUBLISHABLE_KEY # from a Clerk production instance for your domain
+        sync: false
+      - key: ATRIUM_PUBLIC_URL            # e.g. https://atrium-web.onrender.com
+        sync: false
+      - key: ATRIUM_STORAGE
+        value: supabase
+      - key: ATRIUM_SUPABASE_URL
+        sync: false
+      - key: ATRIUM_SUPABASE_SERVICE_KEY
+        sync: false
+      - key: ATRIUM_REDIS_URL             # optional: e.g. an Upstash rediss:// URL; enables the worker
+        sync: false
+      - key: ATRIUM_SENTRY_DSN            # optional
+        sync: false
+      - key: LANGFUSE_PUBLIC_KEY          # optional
+        sync: false
+      - key: LANGFUSE_SECRET_KEY
+        sync: false
+
+services:
+  - type: web
+    name: atrium-web
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - fromGroup: atrium
+
+  - type: worker
+    name: atrium-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python -m app.worker
+    envVars:
+      - fromGroup: atrium

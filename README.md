@@ -58,18 +58,24 @@ For frontend development, run `npm run dev` in `frontend/` (port 5173, proxies t
 
 ## Ship it
 
-One process serves the API and the built UI. To deploy:
+One Docker image (`Dockerfile`) serves the API and the built UI, and also runs as a worker. It deploys
+to any container host; `render.yaml` is a ready Render Blueprint (New > Blueprint, pick this repo).
 
-1. **Auth**: create a Clerk application and set `ATRIUM_CLERK_PUBLISHABLE_KEY`. Do not set `ATRIUM_DEV_AUTH`.
-2. **Secret**: set `ATRIUM_SECRET_KEY` (command in `.env.example`). It encrypts users' API keys.
-3. **Database**: set `ATRIUM_DATABASE_URL` to a Postgres connection string (Neon and Supabase have free
-   hosted tiers). It must be the `postgresql://...` URL, not an API key. On Supabase use the direct or
-   session-pooler connection (port 5432). The app migrates the schema itself on start (Alembic), and document vectors live
-   in the same database; there is no separate vector store to set up.
-4. **Host**: any Python host (Render, Railway, Fly). Build `frontend/`, then start
-   `uvicorn app.main:app --host 0.0.0.0 --port $PORT` from `backend/`.
-5. **Run a single instance.** Live events and background missions are held in process memory; see
-   "Known limits" before scaling out.
+1. **Auth**: a Clerk production instance for your domain; set `ATRIUM_CLERK_PUBLISHABLE_KEY`. Never set
+   `ATRIUM_DEV_AUTH` on a server.
+2. **Secret**: `ATRIUM_SECRET_KEY` (command in `.env.example`). It encrypts users' API keys and MCP
+   credentials; keep it stable.
+3. **Database**: `ATRIUM_DATABASE_URL`, a Postgres connection string. On Supabase use the **Session
+   pooler** string (IPv4; the direct `db.<project>.supabase.co` host is IPv6-only, which many hosts
+   cannot reach). The app migrates the schema on start, including pgvector.
+4. **Files**: `ATRIUM_STORAGE=supabase` plus the project URL and service key, with a private bucket,
+   so uploads survive deploys.
+5. **Public URL**: `ATRIUM_PUBLIC_URL`, the address users reach the app at (OAuth sign-ins return there).
+6. **Optional**: `ATRIUM_REDIS_URL` (for example Upstash) to run missions in a separate worker service;
+   `ATRIUM_SENTRY_DSN` for error tracking; Langfuse keys for tracing.
+
+The host's health check is `GET /api/health`. Every push runs CI (tests, a migrations-match-models
+check, the UI build, and the Docker build).
 
 ## Check it
 
@@ -112,8 +118,8 @@ frontend/src/Markdown.tsx  safe Markdown rendering of agent replies
 
 ## Known limits
 
-- **Not yet run against live services.** The test-suite uses a scripted model. Real OpenRouter calls,
-  Clerk sign-in, Postgres and Langfuse are implemented against their documented interfaces but have
-  not been exercised end to end here, because no accounts or keys were available. Expect a round of
-  fixes on first contact.
+- **Live services checked by hand, not by tests.** Real OpenRouter calls, Clerk, Supabase (Postgres,
+  pgvector) and the MCP shelf have been exercised for real. Supabase Storage, Redis, Sentry, an OAuth
+  sign-in with a real provider and an actual deploy are built and tested against stand-ins only.
 - **Agent locks are per process.** With several workers, one agent can work two tasks at once.
+- **OAuth sign-ins** must return to the web process that started them (fine with one web process).

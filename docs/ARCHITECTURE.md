@@ -297,6 +297,18 @@ requests for the web process, and both sides scale independently. Two limits rem
 "one task at a time" lock is per process, so with several workers an agent can work two tasks at once;
 and an OAuth sign-in must come back to the web process that started it.
 
+## Production
+
+- **Deploy**: one Docker image runs the web process or a worker (`Dockerfile`, `render.yaml`).
+- **Health**: `GET /api/health` checks the database (and Redis when configured).
+- **Errors**: Sentry when `ATRIUM_SENTRY_DSN` is set, for the web process and workers, with no
+  personal data attached.
+- **Rate limits**: per user and per action (20 chat messages a minute by default, uploads, adding MCP
+  servers, sign-ins, settings). Counted in Redis when configured, so every web process shares one count;
+  otherwise in memory. Over the limit returns 429 with `Retry-After`.
+- **CI**: GitHub Actions runs the tests, checks that migrations match the models, builds the UI and
+  builds the Docker image on every push.
+
 ## Failure and resume
 
 - **Transient errors retry automatically.** Network failures, timeouts, rate limits and provider

@@ -1030,3 +1030,20 @@ async def test_web_queues_missions_a_worker_runs_them_and_events_reach_the_brows
         runtime.sockets["u-split"].discard(browser)
         listener.cancel()
         await bus.close()
+
+
+# ------------------------------ production ops ------------------------------
+
+def test_health_check():
+    assert TestClient(app).get("/api/health").json() == {"ok": True, "mode": "single"}
+
+
+def test_chat_is_rate_limited_per_user(monkeypatch):
+    monkeypatch.setattr(settings, "chat_per_minute", 2)
+    from app import ops
+    ops._windows.clear()
+    give_key("u-limit")
+    c = TestClient(app)
+    codes = [c.post("/api/chat", json={"content": "hi"}, headers={"X-User": "u-limit"}).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    assert c.post("/api/chat", json={"content": "hi"}, headers={"X-User": "u-other"}).status_code == 200  # per user
