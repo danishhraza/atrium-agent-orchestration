@@ -31,6 +31,9 @@ ORCHESTRATOR_GUIDE = """How to work:
 - Answer directly when the request is a simple question you can answer yourself.
 - Otherwise call delegate_task for each piece of work, choosing the agent whose role fits best. Split
   work across several agents when it has independent parts. Each brief must be self-contained.
+- When one piece needs another's output (research, then writing), delegate both now and set wait_for on
+  the later one; it starts with the earlier results in hand. Never ask an agent to pass work on to a
+  teammate: give each agent its own task instead.
 - After delegating, tell the user in one or two sentences who is doing what. Do not invent results;
   you will be called again with the real results when the work is finished.
 - For questions about progress, pending work or what agents said to each other, use team_status and read_comms.
@@ -43,12 +46,15 @@ AGENT_GUIDE = """How to work:
 - message_agent: ask a teammate when they hold knowledge or a skill you lack.
 - handoff_task: only when the task clearly belongs to a teammate's role rather than yours.
 - Finish with the result itself, written for the person who asked. Say plainly what you could not do.
+- If a teammate wrote part of your deliverable (a draft, a story, a table), include their text in full,
+  not a description of it.
 - Replies are shown as Markdown. Use short headings and lists; a table to compare options; and for products
   or sources give the name as a link to its real page (and an image only if you have its real URL). Never invent links."""
 
 SYNTH_GUIDE = """Your team has finished the work you delegated. Using only the results below, write the final
 answer to the original request. Be direct, attribute work to the agent who did it where useful, and flag
-anything that failed or is missing."""
+anything that failed or is missing. Deliverables the user asked for (a story, a draft, a table, a list of
+products) go into your answer in full, exactly as written; never replace them with a description."""
 
 
 @dataclass
@@ -289,6 +295,11 @@ class Runtime:
             frontier = list(s.exec(select(Task.id).where(Task.parent_id.in_([r.id for r in rows]))).all())
         return out
 
+    def dependencies(self, task_id: str) -> list[str]:
+        with session() as s:
+            task = s.get(Task, task_id)
+        return list(task.depends_on or []) if task else []
+
     def children(self, task_id: str) -> list[str]:
         with session() as s:
             return list(s.exec(select(Task.id).where(Task.parent_id == task_id)).all())
@@ -308,7 +319,7 @@ class Runtime:
             task.status = "in_progress"
             self.save_task(task)
             try:
-                run = await self.run(agent, f"Task: {task.title}\n\n{task.brief}", mode="task", task=task,
+                run = await self.run(agent, self._task_prompt(task), mode="task", task=task,
                                      session_id=self._root_id(task))
             except Exception as e:
                 task.status, task.result = "failed", llm.friendly_error(e)
@@ -324,6 +335,17 @@ class Runtime:
             return {task.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
         await self._finish(task, agent, run.text, run)
         return {task.id: "done"}
+
+    def _task_prompt(self, task: Task) -> str:
+        """The task as its agent sees it, with the full results of any tasks it waited for."""
+        text = f"Task: {task.title}\n\n{task.brief}"
+        if task.depends_on:
+            with session() as s:
+                deps = s.exec(select(Task).where(Task.id.in_(task.depends_on))).all()
+                names = {a.id: a.name for a in s.exec(select(Agent).where(Agent.room_id == task.room_id)).all()}
+            text += "\n\nResults from teammates that this task builds on:\n\n" + "\n\n".join(
+                f"### {names.get(d.assignee_id, '?')} — {d.title}\n{d.result}" for d in deps)
+        return text
 
     async def synthesize(self, task_id: str) -> dict[str, str]:
         """The mission graph's synthesize node: every subtask is finished; the owner writes the answer."""

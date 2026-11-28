@@ -21,7 +21,7 @@ from app.db import Agent, Message, Room, RunLog, Task, User, create_room, ensure
 from app.main import app
 from app.runtime import runtime
 from app.seed import seed_demo
-from app.tools import Ctx, calculator, message_agent, web_fetch
+from app.tools import Ctx, calculator, delegate_task, message_agent, web_fetch
 from evals.router_bench import evaluate
 from tests import fake_llm
 
@@ -326,6 +326,48 @@ async def test_missions_from_before_the_engine_are_rebuilt_from_task_rows():
     assert (mission.status, sub.status) == ("done", "done")
 
 
+async def test_a_task_can_wait_for_another_and_receives_its_result(monkeypatch):
+    """Research, then writing: the writer gets its own task, starts after the research is done,
+    and sees the research in full. (This is the case that lost a story when it went through a consult.)"""
+    t = await team("u-pipeline")
+    default = fake_llm.respond
+    order = []
+
+    def pipeline(messages, tool_names):
+        system = messages[0]["content"]
+        if system.startswith("You are Jarvis,") and "delegate_task" in tool_names and messages[-1]["role"] == "user":
+            ids = dict(re.findall(r"^- (\w+) \(id: (\w+)\)", system, re.M))
+            return {"tool_calls": [
+                ("delegate_task", {"agent": ids["Quinn"], "title": "Research", "brief": "Find the Growth plan price"}),
+                ("delegate_task", {"agent": ids["Wren"], "title": "Write it up", "brief": "Write a one-line pitch",
+                                   "wait_for": ["Research"]})]}
+        if system.startswith("You are Quinn,") and messages[-1]["role"] == "user":
+            order.append("research")
+            return fake_llm.say("RESEARCH-RESULT: Growth is $79 per seat")
+        if system.startswith("You are Wren,") and messages[-1]["role"] == "user":
+            order.append("write")
+            assert "RESEARCH-RESULT: Growth is $79 per seat" in messages[-1]["content"]  # full result handed over
+            return fake_llm.say("PITCH: Growth at $79 a seat pays for itself.")
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", pipeline)
+    await runtime.chat(t["Jarvis"], "Price it, then pitch it")
+    await runtime.idle()
+
+    by_title = {x.title: x for x in tasks_of("u-pipeline")}
+    assert order == ["research", "write"]
+    assert by_title["Write it up"].depends_on == [by_title["Research"].id]
+    assert by_title["Write it up"].result == "PITCH: Growth at $79 a seat pays for itself."
+    assert all(x.status == "done" for x in by_title.values())
+
+
+async def test_wait_for_must_name_a_task_from_the_same_turn():
+    t = await team("u-badwait")
+    ctx = Ctx(rt=runtime, creds=llm.creds("u-badwait"), agent=t["Jarvis"], text="x", mode="chat")
+    out = await delegate_task(ctx, agent="Wren", title="Write", brief="b", wait_for=["Nonexistent"])
+    assert out.startswith("Error: wait_for must name tasks you delegated earlier")
+
+
 # ------------------------------ keys and auth ------------------------------
 
 async def test_without_a_key_the_agent_asks_for_one():
@@ -542,4 +584,5 @@ def test_migration_upgrades_a_pre_rooms_database_in_place(tmp_path):
         assert room.name == "Main room"
         assert conn.execute(sa.text("SELECT room_id FROM agent WHERE id = 'a1'")).scalar() == room.id
         assert conn.execute(sa.text("SELECT room_id FROM message WHERE id = 'm1'")).scalar() == room.id
-        assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0002"
+        assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+        assert conn.execute(sa.text("SELECT depends_on FROM task")).fetchall() == []  # column exists

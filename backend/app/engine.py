@@ -8,7 +8,7 @@
 
 2. The MISSION graph runs a whole delegated request, as a scheduler over the task tree:
 
-       START -> dispatch -> Send(run_task, t) for every pending task      (in parallel)
+       START -> dispatch -> Send(run_task, t) for every pending task whose wait_for tasks are done (in parallel)
                     ^       Send(synthesize, t) for every task whose subtasks are all finished
                     |                 |
                     +-----------------+   until the mission's root task is done
@@ -232,10 +232,13 @@ def route(state: MissionState, runtime: Runtime[MissionContext]) -> list[Send] |
     status = state["status"]
     if status.get(state["root"]) in TERMINAL:
         return END
-    sends = [Send("run_task", {"task_id": t}) for t, s in status.items() if s == "pending"]
+    rt = runtime.context.rt
+    # A pending task runs once every task it waits for is done (most wait for nothing).
+    sends = [Send("run_task", {"task_id": t}) for t, s in status.items()
+             if s == "pending" and all(status.get(d) == "done" for d in rt.dependencies(t))]
     for t, s in status.items():
         if s == "waiting":
-            kids = runtime.context.rt.children(t)
+            kids = rt.children(t)
             if kids and all(status.get(k) in TERMINAL for k in kids):
                 sends.append(Send("synthesize", {"task_id": t}))
     return sends or END

@@ -187,27 +187,42 @@ async def handoff_task(ctx: Ctx, agent: str, notes: str) -> str:
 
 
 @tool("delegate_task", "Assign a task to one of the agents you can delegate to. It runs in the background; "
-      "you are called again with every result once all delegated tasks finish. Call once per task.",
+      "you are called again with every result once all delegated tasks finish. Call once per task. "
+      "Tasks run in parallel unless you set wait_for: then the task starts only after those tasks finish, "
+      "and its agent receives their full results.",
       {"agent": _str("agent name or id"), "title": _str("short task title"),
-       "brief": _str("complete instructions: the agent sees only this, not your conversation")},
+       "brief": _str("complete instructions: the agent sees only this, not your conversation"),
+       "wait_for": {"type": "array", "items": {"type": "string"},
+                    "description": "optional: titles of tasks you delegated earlier in this turn that must finish first"}},
       ["agent", "title", "brief"])
-async def delegate_task(ctx: Ctx, agent: str, title: str, brief: str) -> str:
+async def delegate_task(ctx: Ctx, agent: str, title: str, brief: str, wait_for: list[str] | None = None) -> str:
     me, rt = ctx.agent, ctx.rt
     target = find_agent(me.room_id, agent)
     if not target or target.id == me.id or target.is_orchestrator:
         return f"Error: no agent called '{agent}' to delegate to."
     if not me.is_orchestrator and target.parent_id != me.id:
         return f"Error: {target.name} does not report to you."
+    after = []
+    if wait_for:
+        with session() as s:
+            earlier = s.exec(select(Task).where(Task.id.in_(ctx.spawned))).all() if ctx.spawned else []
+        by_name = {t.title.strip().lower(): t.id for t in earlier} | {t.id: t.id for t in earlier}
+        unknown = [w for w in wait_for if w.strip().lower() not in by_name]
+        if unknown:
+            known = ", ".join(f"'{t.title}'" for t in earlier) or "none yet"
+            return f"Error: wait_for must name tasks you delegated earlier in this turn ({known}); not found: {unknown}."
+        after = [by_name[w.strip().lower()] for w in wait_for]
     if ctx.task is None:  # first delegation of a chat turn opens a mission to hang the subtasks on
         ctx.task = Task(id=ctx.mission_id or new_id(), user_id=me.user_id, room_id=me.room_id, title=ctx.text[:80], brief=ctx.text,
                         status="in_progress", assignee_id=me.id)
         rt.save_task(ctx.task)
     sub = Task(user_id=me.user_id, room_id=me.room_id, title=title, brief=brief, assignee_id=target.id,
-               created_by=me.id, parent_id=ctx.task.id)
+               created_by=me.id, parent_id=ctx.task.id, depends_on=after)
     rt.save_task(sub)
     ctx.spawned.append(sub.id)
     rt.say(me, me.id, target.id, "delegate", f"{title}\n{brief}", task_id=sub.id)
-    return f"Delegated to {target.name} (task {sub.id})."
+    waits = f", starting after {len(after)} other task(s) finish" if after else ""
+    return f"Delegated to {target.name} (task {sub.id}{waits})."
 
 
 @tool("team_status", "See what every agent is doing right now, plus open and recently finished tasks.")

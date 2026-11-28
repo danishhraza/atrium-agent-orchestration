@@ -31,6 +31,7 @@ export interface Task {
   parent_id: string | null;
   result: string;
   handoffs: number;
+  depends_on: string[];
   room_id: string;
   created_at: string;
 }

@@ -100,6 +100,8 @@ class Task(SQLModel, table=True):
     assignee_id: str
     created_by: str = "user"       # agent id or "user"
     parent_id: str | None = Field(default=None, index=True)
+    # Sibling tasks that must finish first; their results are handed to this task's agent.
+    depends_on: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     result: str = ""
     handoffs: int = 0
     trace_id: str | None = None

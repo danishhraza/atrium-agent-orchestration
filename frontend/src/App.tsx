@@ -256,7 +256,11 @@ function Tasks({ tasks, name, run }: { tasks: Task[]; name: (id: string) => stri
       <div className="task" style={{ marginLeft: depth * 18 }} onClick={() => setOpen(open === t.id ? null : t.id)}>
         <span className={`chip s-${t.status}`}>{t.status.replace("_", " ")}</span>
         <span className="title">{t.title}</span>
-        <span className="owner">{name(t.assignee_id)}{t.handoffs > 0 && ` · ${t.handoffs} handoff${t.handoffs > 1 ? "s" : ""}`}</span>
+        <span className="owner">
+          {name(t.assignee_id)}{t.handoffs > 0 && ` · ${t.handoffs} handoff${t.handoffs > 1 ? "s" : ""}`}
+          {t.status === "pending" && t.depends_on?.length > 0 &&
+            ` · after ${t.depends_on.map((d) => tasks.find((x) => x.id === d)?.title ?? "another task").join(", ")}`}
+        </span>
         {(t.status === "failed" || t.status === "paused" || sorted.some((c) => c.parent_id === t.id && c.status === "failed")) && (
           <button className="retry" title="Run only the failed work again; finished tasks keep their results"
                   onClick={(e) => { e.stopPropagation(); run(() => api.retryTask(t.id)); }}>Retry</button>
