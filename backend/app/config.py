@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     clerk_publishable_key: str = ""
     dev_auth: bool = False          # local development only: skip login, act as a fixed dev user
     allowed_origins: str = "http://localhost:5173"  # comma-separated, for CORS during frontend dev
+    public_url: str = "http://localhost:8000"  # where this app is reachable; OAuth providers redirect back here
 
     # --- Encryption key for user API keys at rest (Fernet). Required unless dev_auth is on.
     secret_key: str = ""

@@ -906,3 +906,81 @@ async def test_registry_search_keeps_only_usable_hosted_servers(monkeypatch):
     assert [(r["name"], r["url"]) for r in results] == [("Example", "https://mcp.example.com/mcp"),
                                                         ("Acme CRM", "https://crm.acme.dev/mcp")]
     assert results[1]["headers"] == [{"name": "Authorization", "required": True, "secret": True, "description": ""}]
+
+
+# ------------------------------ OAuth sign-in for MCP servers ------------------------------
+
+def test_a_server_with_an_oauth_challenge_is_saved_as_needing_sign_in(monkeypatch):
+    from app import mcp, mcp_oauth
+
+    async def unauthorized(server, fresh=False):
+        raise mcp.McpError("Could not reach Docs: HTTPStatusError: 401 Unauthorized")
+
+    async def yes(url):
+        return True
+
+    monkeypatch.setattr(mcp, "fetch_tools", unauthorized)
+    monkeypatch.setattr(mcp, "_is_public", lambda host: True)
+    monkeypatch.setattr(mcp_oauth, "wants_oauth", yes)
+    give_key("u-oauth-add")
+    added = TestClient(app).post("/api/mcp", json={"name": "Docs", "url": "https://docs.example.com/mcp"},
+                                 headers={"X-User": "u-oauth-add"}).json()
+    assert added["oauth_status"] == "needs_sign_in" and added["tools"] == []
+
+
+async def test_oauth_tokens_are_stored_encrypted():
+    from mcp.shared.auth import OAuthToken
+    from app import mcp_oauth
+    from app.db import McpServer
+
+    with session() as s:
+        server = McpServer(user_id="u-oauth-store", name="Docs", url="https://docs.example.com/mcp", oauth_status="needs_sign_in")
+        s.add(server)
+        s.commit()
+    store = mcp_oauth.DbTokenStorage(server.id)
+    await store.set_tokens(OAuthToken(access_token="secret-access", token_type="Bearer", refresh_token="secret-refresh"))
+    assert (await store.get_tokens()).refresh_token == "secret-refresh"
+    with session() as s:
+        raw = s.get(McpServer, server.id).oauth_tokens
+    assert raw and "secret" not in raw
+
+
+async def test_the_sign_in_flow_completes_when_the_provider_redirects_back():
+    from mcp.shared.auth import OAuthToken
+    from app import mcp, mcp_oauth
+    from app.db import McpServer
+
+    with session() as s:
+        server = McpServer(user_id="u-oauth-flow", name="Docs", url="https://docs.example.com/mcp", oauth_status="needs_sign_in")
+        s.add(server)
+        s.commit()
+
+    async def connect(auth):  # stands in for the SDK's flow: ask for a browser, wait for the callback, store tokens
+        ctx = auth.context
+        await ctx.redirect_handler("https://auth.example.com/authorize?client_id=c&state=st-123")
+        code, state = await ctx.callback_handler()
+        assert (code, state) == ("the-code", "st-123")
+        await ctx.storage.set_tokens(OAuthToken(access_token="tok", token_type="Bearer"))
+        return []
+
+    url = await mcp_oauth.start_sign_in(server, connect)
+    assert url.startswith("https://auth.example.com/authorize")
+    c = TestClient(app)
+    assert "expired" in c.get("/api/mcp/oauth/callback?code=x&state=unknown").text      # a stray callback does nothing
+    assert mcp_oauth.finish_sign_in("the-code", "st-123")
+    for _ in range(100):
+        with session() as s:
+            if s.get(McpServer, server.id).oauth_status == "connected":
+                break
+        await asyncio.sleep(0.01)
+    with session() as s:
+        done = s.get(McpServer, server.id)
+    assert done.oauth_status == "connected" and done.oauth_tokens
+    assert not mcp_oauth.finish_sign_in("the-code", "st-123")                         # each sign-in completes once
+
+    with session() as s:
+        done.oauth_status = "needs_sign_in"
+        s.merge(done)
+        s.commit()
+    with pytest.raises(mcp.McpError, match="needs you to sign in"):                    # lapsed: skipped in runs
+        await mcp.fetch_tools(done, fresh=True)

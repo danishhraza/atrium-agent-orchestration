@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import engine, llm, mcp, rag, router, security, storage, telemetry
+from . import engine, llm, mcp, mcp_oauth, rag, router, security, storage, telemetry
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
@@ -23,6 +24,11 @@ from .seed import seed_demo
 from .tools import OPTIONAL
 
 MAX_UPLOAD = 20 * 1024 * 1024
+CALLBACK_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Atrium</title></head>
+<body style="font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;background:#6a5cf0;color:#fff">
+<div style="text-align:center"><h2>{title}</h2><p>{body}</p></div>
+<script>try {{ window.opener && window.opener.postMessage("atrium-oauth-done", "*"); }} catch (e) {{}}
+setTimeout(function () {{ window.close(); }}, 1500);</script></body></html>"""
 
 
 @asynccontextmanager
@@ -357,7 +363,8 @@ def mcp_servers(user: str = Depends(current_user)):
 def _server_view(server: McpServer) -> dict:
     """Header values (API keys) never leave the server; only their names are shown."""
     return {"id": server.id, "name": server.name, "url": server.url, "catalog_id": server.catalog_id,
-            "header_names": server.header_names, "require_approval": server.require_approval}
+            "header_names": server.header_names, "require_approval": server.require_approval,
+            "oauth_status": server.oauth_status}
 
 
 @app.post("/api/mcp")
@@ -375,17 +382,47 @@ async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
             raise HTTPException(422, "name is required")
     headers = {k.strip(): v.strip() for k, v in (data.headers or {}).items() if k.strip() and v.strip()}
     try:
-        # Shelf servers only read (search); anything added by URL might act, so it asks first by default.
-        server = McpServer(user_id=user, name=name, url=mcp.check_url(url), catalog_id=data.catalog_id,
-                           require_approval=not data.catalog_id,
-                           headers=security.encrypt(json.dumps(headers)) if headers else "", header_names=sorted(headers))
-        tools = await mcp.fetch_tools(server, fresh=True)
+        url = mcp.check_url(url)
     except mcp.McpError as e:
         raise HTTPException(422, str(e))
+    # Shelf servers only read (search); anything added by URL might act, so it asks first by default.
+    server = McpServer(user_id=user, name=name, url=url, catalog_id=data.catalog_id, require_approval=not data.catalog_id,
+                       headers=security.encrypt(json.dumps(headers)) if headers else "", header_names=sorted(headers))
+    try:
+        tools = await mcp.fetch_tools(server, fresh=True)
+    except mcp.McpError as e:
+        # A server that answers with an OAuth challenge is saved as "needs sign-in": the user signs in next.
+        if headers or not await mcp_oauth.wants_oauth(server.url):
+            raise HTTPException(422, str(e))
+        server.oauth_status, tools = "needs_sign_in", []
     with session() as s:
         s.add(server)
         s.commit()
     return {**_server_view(server), "tools": [t.name for t in tools]}
+
+
+@app.post("/api/mcp/{server_id}/connect")
+async def sign_in_mcp_server(server_id: str, user: str = Depends(current_user)):
+    """Start the OAuth sign-in for a server. Returns the provider's sign-in URL for the browser to open."""
+    server = owned(McpServer, server_id, user)
+    if not server.oauth_status:
+        raise HTTPException(422, "this server does not use sign-in")
+    try:
+        url = await mcp_oauth.start_sign_in(server, lambda auth: mcp.connect_with(server, auth))
+    except Exception as e:
+        raise HTTPException(502, f"Could not start signing in to {server.name}: {type(e).__name__}: {str(e)[:200]}")
+    return {"authorize_url": url}
+
+
+@app.get("/api/mcp/oauth/callback", response_class=HTMLResponse)
+def mcp_oauth_callback(code: str = "", state: str = "", error: str = ""):
+    """Where the provider sends the browser back after sign-in. Unauthenticated by necessity: the random
+    state value ties it to the sign-in that started it, and an unknown state does nothing."""
+    if error:
+        return CALLBACK_PAGE.format(title="Sign-in was cancelled", body=f"The provider said: {error[:100]}. You can close this window.")
+    if not code or not mcp_oauth.finish_sign_in(code, state):
+        return CALLBACK_PAGE.format(title="This sign-in has expired", body="Start it again from Settings. You can close this window.")
+    return CALLBACK_PAGE.format(title="Signed in", body="Your agents can now use this server. You can close this window.")
 
 
 @app.patch("/api/mcp/{server_id}")

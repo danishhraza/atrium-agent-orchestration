@@ -500,6 +500,23 @@ function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
     } catch (e) { setNote((e as Error).message); }
     setBusy(false);
   };
+  const signIn = async (s: McpServer) => {
+    setNote(`Opening ${s.name} sign-in…`);
+    // Open the window first (inside the click), so the browser does not block it as a pop-up.
+    const win = window.open("", "atrium-oauth", "width=520,height=720");
+    try {
+      const { authorize_url } = await api.connectMcp(s.id);
+      if (win) win.location.href = authorize_url; else window.open(authorize_url, "_blank");
+      setNote(`Sign in to ${s.name} in the new window. This list updates when you are done.`);
+    } catch (e) { win?.close(); setNote((e as Error).message); }
+  };
+  useEffect(() => {
+    const done = (e: MessageEvent) => {
+      if (e.data === "atrium-oauth-done") setTimeout(() => { run(async () => {}); setNote("Signed in."); }, 1500);
+    };
+    window.addEventListener("message", done);
+    return () => window.removeEventListener("message", done);
+  }, [run]);
   const test = async (s: McpServer) => {
     setNote(`Checking ${s.name}…`);
     try { const r = await api.testMcp(s.id); setNote(`${s.name} is up: ${r.tools.map((t) => t.name).join(", ")}`); }
@@ -542,6 +559,8 @@ function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
           <label className="check" title="Pause the mission and ask you before any of this server's tools runs">
             <input type="checkbox" checked={s.require_approval} onChange={(e) => run(() => api.setMcpApproval(s.id, e.target.checked))} />ask first
           </label>
+          {s.oauth_status === "needs_sign_in" && <button className="primary" onClick={() => signIn(s)}>Sign in</button>}
+          {s.oauth_status === "connected" && <span className="pill ok">signed in</span>}
           <button onClick={() => test(s)}>Test</button>
           <button className="danger" onClick={() => confirm(`Remove ${s.name}? Agents lose its tools.`) && run(() => api.deleteMcp(s.id))}>Remove</button>
         </div>

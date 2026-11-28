@@ -60,9 +60,24 @@ def slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:20] or "server"
 
 
-def _connection(server: McpServer) -> dict:
+def _connection(server: McpServer, auth=None) -> dict:
     headers = json.loads(security.decrypt(server.headers)) if server.headers else None
-    return {"transport": "streamable_http", "url": server.url, "headers": headers or None, "timeout": CONNECT_TIMEOUT}
+    conn = {"transport": "streamable_http", "url": server.url, "headers": headers or None, "timeout": CONNECT_TIMEOUT}
+    if auth is None and server.oauth_status:  # an OAuth server: use its stored sign-in (see mcp_oauth.py)
+        from .mcp_oauth import runtime_auth
+
+        auth = runtime_auth(server)
+    if auth is not None:
+        conn["auth"] = auth
+    return conn
+
+
+async def connect_with(server: McpServer, auth) -> list[BaseTool]:
+    """Open the server with a specific auth (the interactive sign-in) and cache its tools."""
+    client = MultiServerMCPClient({slug(server.name): _connection(server, auth)})
+    tools = await client.get_tools()
+    _cache[server.id] = (time.monotonic(), tools)
+    return tools
 
 
 async def fetch_tools(server: McpServer, fresh: bool = False) -> list[BaseTool]:
@@ -70,6 +85,8 @@ async def fetch_tools(server: McpServer, fresh: bool = False) -> list[BaseTool]:
     hit = _cache.get(server.id)
     if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
         return hit[1]
+    if server.oauth_status == "needs_sign_in":
+        raise McpError(f"{server.name} needs you to sign in (Settings, Tool servers).")
     client = MultiServerMCPClient({slug(server.name): _connection(server)})
     try:
         tools = await asyncio.wait_for(client.get_tools(), CONNECT_TIMEOUT + 10)

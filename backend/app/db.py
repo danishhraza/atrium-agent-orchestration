@@ -81,6 +81,10 @@ class McpServer(SQLModel, table=True):
     headers: str = ""               # encrypted JSON of auth headers (security.encrypt); never sent to the client
     header_names: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     catalog_id: str | None = None   # set when added from the shelf
+    # OAuth sign-in (servers like Notion's): "" for key/no auth, else connected | needs_sign_in.
+    oauth_status: str = ""
+    oauth_tokens: str = ""          # encrypted JSON of the access/refresh tokens
+    oauth_client: str = ""          # encrypted JSON of the dynamically registered OAuth client
     # Pause the mission and ask the user before any of this server's tools runs (see engine.call_tools).
     require_approval: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, server_default=false()))
     created_at: datetime = Field(default_factory=now)

@@ -127,7 +127,7 @@ autogenerate does not know how to backfill existing rows (see `0002_rooms.py` fo
 | `agent` | agent | name, role, instructions, tier, model override, tools, `parent_id` (reports to), `is_orchestrator` | `user_id`, `room_id` |
 | `box` | knowledge box | name, description | `user_id` |
 | `agentbox` | agent-to-box grant | `agent_id`, `box_id` | via agent and box |
-| `mcpserver` | MCP tool server the user added | name, URL, encrypted auth headers, header names, shelf id | `user_id` |
+| `mcpserver` | MCP tool server the user added | name, URL, encrypted auth headers, header names, shelf id, ask-first switch, OAuth status and encrypted tokens | `user_id` |
 | `agentmcp` | agent-to-server grant | `agent_id`, `server_id` | via agent and server |
 | `approval` | tool call waiting for a yes or no | interrupt id, mission, task, agent, tool, arguments, status, note | `user_id`, `room_id` |
 | `document` | uploaded file | filename, chunk count, `box_id` | `user_id` |
@@ -254,6 +254,16 @@ boxes: you add servers to your account, then grant each agent the ones it may us
   prompt says so, so it can tell the user instead of guessing.
 - **Results** arrive as MCP content blocks; their text is passed to the model, truncated past 12,000
   characters.
+
+**Servers that need a sign-in (OAuth).** Some servers, like Notion's official one, use OAuth instead
+of a key. Adding one whose anonymous request gets an OAuth challenge saves it as "needs sign-in";
+**Sign in** then opens the provider's login in a new window. The protocol (discovery from the 401
+challenge, dynamic client registration, PKCE, token refresh) is the official MCP SDK's
+`OAuthClientProvider`; `app/mcp_oauth.py` gives it encrypted token storage on the server's row, hands
+its sign-in URL to the browser, and waits for `/api/mcp/oauth/callback`. Agents' runs reuse the stored
+tokens; if they can no longer be refreshed, the server goes back to "needs sign-in" and its tools are
+skipped. The provider must be able to redirect back to the app, so `ATRIUM_PUBLIC_URL` must be the
+address users reach the app at.
 
 **Approvals.** Each server has an "ask first" switch (on by default for servers added by URL, off for
 the read-only search servers on the shelf). When an agent in a mission calls such a tool, the tools step
