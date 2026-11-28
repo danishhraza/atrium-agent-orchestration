@@ -359,6 +359,10 @@ async def test_a_task_can_wait_for_another_and_receives_its_result(monkeypatch):
     assert by_title["Write it up"].depends_on == [by_title["Research"].id]
     assert by_title["Write it up"].result == "PITCH: Growth at $79 a seat pays for itself."
     assert all(x.status == "done" for x in by_title.values())
+    with session() as s:  # the hand-over is visible: Quinn "sends" the research to Wren
+        handover = s.exec(select(Message).where(Message.user_id == "u-pipeline", Message.kind == "handover")).one()
+    assert (handover.sender, handover.recipient) == (t["Quinn"].id, t["Wren"].id)
+    assert "RESEARCH-RESULT" in handover.content
 
 
 async def test_wait_for_must_name_a_task_from_the_same_turn():

@@ -10,7 +10,9 @@ to each other to talk.
   Agents optionally report to a lead, who can delegate further.
 - **One point of contact**: ask Jarvis for anything, including "what's everyone working on?" and
   "what did Eli tell Wren?". Or message any agent directly for a single reply.
-- **Real teamwork**: agents delegate, hand off tasks, and consult each other. Every exchange is logged.
+- **Real teamwork**: agents delegate, hand off tasks, and consult each other. A task can wait for others
+  and receive their results (research, then writing). The room draws who assigned what to whom and
+  every hand-over between agents. Every exchange is logged.
 - **Tools from any MCP server**: give agents web search (free, from the built-in shelf) or any MCP server
   by URL. Like knowledge boxes, each agent only gets the servers you grant it.
 - **Selective RAG**: upload files into knowledge boxes; an agent can only search boxes it is assigned.

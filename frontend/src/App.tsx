@@ -148,7 +148,7 @@ export default function App({ account }: { account: ReactNode }) {
 
   return (
     <div className="app">
-      <Room agents={agents} bubbles={bubbles} packets={packets} selected={selected} openTasks={openTasks}
+      <Room agents={agents} bubbles={bubbles} packets={packets} tasks={tasks} selected={selected} openTasks={openTasks}
             onSelect={(id) => { setSelected(id); setTab("chat"); }} onEdit={setEditing} />
 
       <header className="hud top">

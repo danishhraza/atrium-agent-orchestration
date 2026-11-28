@@ -208,6 +208,14 @@ Raw HTML in model output is never rendered.
 Every step emits `state`, `message` and `task` events over the WebSocket; the floor view is a pure
 function of those events: an agent in the `talking` state walks to its peer's desk.
 
+**Seeing the mission.** The orchestrator sits at the back and everyone else stands on an arc in front,
+in reporting order and evenly spaced (alternating rows past five agents), so any line between two
+agents crosses open floor. The newest mission is drawn on the floor: an arrow from whoever assigned
+each task to its agent, coloured by the task's status, and an orange arrow for every hand-over. A
+hand-over is when a task that waited (`wait_for`) starts: the result it waited for is posted as a
+`handover` message from that agent to this one, so research → writing shows as a triangle: the
+orchestrator assigns both, the researcher hands its result to the writer, and both report back.
+
 ## Tools from MCP servers
 
 Agents can use tools from any Model Context Protocol server, with the same access model as knowledge

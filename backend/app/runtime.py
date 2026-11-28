@@ -324,6 +324,7 @@ class Runtime:
         async with self.locks.setdefault(agent.id, asyncio.Lock()):  # one task at a time per agent
             task.status = "in_progress"
             self.save_task(task)
+            self._hand_over(task)
             try:
                 run = await self.run(agent, self._task_prompt(task), mode="task", task=task,
                                      session_id=self._root_id(task))
@@ -341,6 +342,20 @@ class Runtime:
             return {task.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
         await self._finish(task, agent, run.text, run)
         return {task.id: "done"}
+
+    def _hand_over(self, task: Task) -> None:
+        """Make the hand-over between dependent tasks visible: each task this one waited for 'sends' its
+        result to this task's agent (shown in Comms and as a letter in the room). Posted once, so a
+        resumed task does not repeat it."""
+        if not task.depends_on:
+            return
+        with session() as s:
+            sent = set(s.exec(select(Message.sender).where(Message.task_id == task.id, Message.kind == "handover")).all())
+            deps = s.exec(select(Task).where(Task.id.in_(task.depends_on))).all()
+        for d in deps:
+            if d.assignee_id not in sent:
+                content = f"{d.title}\n\n{d.result}"
+                self.say(task, d.assignee_id, task.assignee_id, "handover", content, task_id=task.id)
 
     def _task_prompt(self, task: Task) -> str:
         """The task as its agent sees it, with the full results of any tasks it waited for."""
