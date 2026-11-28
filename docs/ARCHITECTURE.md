@@ -241,6 +241,9 @@ boxes: you add servers to your account, then grant each agent the ones it may us
   search today), or any URL with an optional auth header. The server is connected to before it is
   saved, so a broken URL or key is rejected straight away. Header values are encrypted like the
   OpenRouter key and never sent back to the browser; only their names are shown.
+- **Browsing the MCP Registry.** Settings can search the official MCP Registry. Only hosted, active,
+  streamable-HTTP servers (latest version) are shown, with the auth headers they need; picking one fills
+  in the add-server form. Listings are unvetted community entries, and the UI says so.
 - **Only public https servers.** Agents act on untrusted text, so a server URL may not point at a
   private or local address. Running local (stdio) MCP programs is not offered: on a shared server that
   would mean running arbitrary code.
@@ -297,8 +300,6 @@ simulated restart.
 
 ## Ideas that would make it more impressive
 
-- **Browse the MCP registry**: search the official MCP Registry from inside the app and add a server in
-  one click, instead of pasting its URL.
 - **Council mode**: fan the same question out to several agents on different models, have them
   critique each other, and let the orchestrator synthesize. The fan-out/fan-in machinery already exists.
 - **Per-agent memory**: a private, writable knowledge box each agent appends its own notes to.

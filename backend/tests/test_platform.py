@@ -880,3 +880,29 @@ async def test_replies_stream_piece_by_piece_and_add_up_to_the_final_reply(monke
     with session() as s:
         log = s.exec(select(RunLog).where(RunLog.user_id == "u-stream")).one()
     assert (log.input_tokens, log.output_tokens, log.cost) == (10, 5, 0.001)  # usage survives streaming
+
+
+async def test_registry_search_keeps_only_usable_hosted_servers(monkeypatch):
+    from app import mcp
+
+    def entry(name, remotes, status="active", title=None):
+        server = {"name": name, "description": "d", "remotes": remotes, **({"title": title} if title else {})}
+        return {"server": server, "_meta": {"io.modelcontextprotocol.registry/official": {"status": status}}}
+
+    payload = {"servers": [
+        entry("com.example/mcp", [{"type": "streamable-http", "url": "https://mcp.example.com/mcp"}]),
+        entry("io.acme/crm", [{"type": "streamable-http", "url": "https://crm.acme.dev/mcp",
+                               "headers": [{"name": "Authorization", "isRequired": True, "isSecret": True}]}], title="Acme CRM"),
+        entry("io.tpl/x", [{"type": "streamable-http", "url": "https://{tenant}.tpl.dev/mcp"}]),   # needs a variable
+        entry("io.old/x", [{"type": "sse", "url": "https://old.dev/sse"}]),                        # wrong transport
+        entry("io.gone/x", [{"type": "streamable-http", "url": "https://gone.dev/mcp"}], status="deprecated"),
+        entry("io.local/x", []),                                                                    # not hosted
+    ]}
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(mcp.httpx, "AsyncClient", lambda **kw: real_client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=payload)), **kw))
+    mcp._registry_cache.clear()
+    results = await mcp.search_registry("anything")
+    assert [(r["name"], r["url"]) for r in results] == [("Example", "https://mcp.example.com/mcp"),
+                                                        ("Acme CRM", "https://crm.acme.dev/mcp")]
+    assert results[1]["headers"] == [{"name": "Authorization", "required": True, "secret": True, "description": ""}]

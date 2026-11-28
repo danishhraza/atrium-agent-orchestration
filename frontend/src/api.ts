@@ -66,6 +66,10 @@ export interface TrainResult { samples: number; tiers_trained: string[]; usable:
 
 export interface McpServer { id: string; name: string; url: string; catalog_id: string | null; header_names: string[]; require_approval: boolean }
 export interface Approval { id: string; agent_id: string; tool: string; args: Record<string, unknown>; task_id: string | null; created_at: string }
+export interface RegistryServer {
+  name: string; registry_name: string; description: string; url: string; website: string | null;
+  headers: { name: string; required: boolean; secret: boolean; description: string }[];
+}
 export interface ShelfItem { id: string; name: string; url: string; description: string; docs: string }
 
 export interface State { room: RoomInfo; agents: Agent[]; boxes: Box[]; mcp_servers: McpServer[]; approvals: Approval[]; tasks: Task[]; messages: Message[]; settings: Settings; config: Config }
@@ -129,6 +133,7 @@ export const api = {
     req<McpServer & { tools: string[] }>("POST", "/mcp", data),
   testMcp: (id: string) => req<{ tools: { name: string; description: string }[] }>("POST", `/mcp/${id}/test`),
   deleteMcp: (id: string) => req("DELETE", `/mcp/${id}`),
+  mcpRegistry: (q: string) => req<RegistryServer[]>("GET", `/mcp/registry?q=${encodeURIComponent(q)}`),
   setMcpApproval: (id: string, require_approval: boolean) => req<McpServer>("PATCH", `/mcp/${id}`, { require_approval }),
   decide: (id: string, approve: boolean, note = "") => req("POST", `/approvals/${id}`, { approve, note }),
 };

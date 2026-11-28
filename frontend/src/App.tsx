@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
   api, connect, type Agent, type Approval, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
-  type RouterStats, type Settings, type ShelfItem, type StatRow, type Task,
+  type RegistryServer, type RouterStats, type Settings, type ShelfItem, type StatRow, type Task,
 } from "./api";
 import Markdown from "./Markdown";
 import Room, { type Packet } from "./Room";
@@ -450,6 +450,39 @@ function StatTable({ title, rows }: { title: string; rows: StatRow[] }) {
   );
 }
 
+function RegistrySearch({ onPick }: { onPick: (r: RegistryServer) => void }) {
+  const [q, setQ] = useState("");
+  const [results, setResults] = useState<RegistryServer[] | null>(null);
+  const [error, setError] = useState("");
+  const search = async () => {
+    setError("");
+    try { setResults(await api.mcpRegistry(q)); } catch (e) { setError((e as Error).message); }
+  };
+  return (
+    <div className="registry">
+      <div className="row">
+        <input value={q} placeholder="Search the MCP Registry (e.g. notion, github, calendar)" aria-label="Search the MCP Registry"
+               onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} />
+        <button onClick={search}>Search</button>
+      </div>
+      {error && <p className="help">{error}</p>}
+      {results && (
+        <>
+          <p className="help">Community listings from the official MCP Registry. They are not vetted: only add servers you trust.</p>
+          {results.length === 0 && <p className="help">No hosted servers found for that search.</p>}
+          {results.map((r) => (
+            <div key={r.registry_name + r.url} className="row">
+              <span className="grow"><b>{r.name}</b> <small>{r.description}</small><br />
+                <small>{r.url}{r.headers.length > 0 && ` · needs ${r.headers.map((h) => h.name).join(", ")}`}</small></span>
+              <button onClick={() => onPick(r)}>Use</button>
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
 function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
   const [shelf, setShelf] = useState<ShelfItem[]>([]);
   const [custom, setCustom] = useState({ name: "", url: "", header: "Authorization", value: "" });
@@ -485,6 +518,10 @@ function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
           <button disabled={busy || installed.has(c.id)} onClick={() => add({ catalog_id: c.id })}>{installed.has(c.id) ? "Added" : "Add"}</button>
         </div>
       ))}
+      <RegistrySearch onPick={(r) => setCustom({
+        name: r.name, url: r.url, value: "",
+        header: r.headers.find((h) => h.required)?.name ?? r.headers[0]?.name ?? "Authorization",
+      })} />
       <div className="cols">
         <label>Name<input value={custom.name} onChange={(e) => setCustom({ ...custom, name: e.target.value })} placeholder="My CRM" /></label>
         <label>Server URL <small>https, streamable HTTP</small>

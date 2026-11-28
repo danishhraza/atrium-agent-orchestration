@@ -338,6 +338,15 @@ def mcp_catalog(user: str = Depends(current_user)):
     return mcp.CATALOG
 
 
+@app.get("/api/mcp/registry")
+async def mcp_registry(q: str = "", user: str = Depends(current_user)):
+    """Search the official MCP Registry (hosted servers only). Results are unvetted community listings."""
+    try:
+        return await mcp.search_registry(q)
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"The MCP Registry could not be reached: {e}")
+
+
 @app.get("/api/mcp")
 def mcp_servers(user: str = Depends(current_user)):
     with session() as s:
