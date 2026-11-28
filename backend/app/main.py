@@ -1,6 +1,7 @@
 """HTTP + WebSocket API. Every route resolves the caller through Clerk (security.current_user)
 and every query is scoped to that user id."""
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 
@@ -12,9 +13,10 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import engine, llm, rag, router, security, telemetry
+from . import engine, llm, mcp, rag, router, security, telemetry
 from .config import TIERS, settings
-from .db import (Agent, AgentBox, Box, Chunk, Document, Message, Room, RunLog, Task, User, create_room,
+from .db import (Agent, AgentBox, AgentMcp, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
+                 create_room,
                  ensure_user, init_db, orchestrator, session)
 from .runtime import runtime
 from .seed import seed_demo
@@ -69,6 +71,14 @@ class AgentIn(BaseModel):
     tools: list[str] | None = None
     parent_id: str | None = None
     box_ids: list[str] | None = None
+    mcp_ids: list[str] | None = None  # MCP servers this agent may use
+
+
+class McpIn(BaseModel):
+    catalog_id: str | None = None     # add from the shelf, or:
+    name: str | None = None
+    url: str | None = None
+    headers: dict[str, str] | None = None  # e.g. {"Authorization": "Bearer ..."}
 
 
 class BoxIn(BaseModel):
@@ -104,7 +114,7 @@ def _settings_view(user: User) -> dict:
 
 
 def _apply(agent: Agent, data: AgentIn, user_id: str) -> None:
-    fields = data.model_dump(exclude_unset=True, exclude={"box_ids", "room_id"})
+    fields = data.model_dump(exclude_unset=True, exclude={"box_ids", "mcp_ids", "room_id"})
     if fields.get("tier") and fields["tier"] not in ("auto", *TIERS):
         raise HTTPException(422, "tier must be auto, fast, balanced or smart")
     with session() as s:
@@ -125,6 +135,11 @@ def _apply(agent: Agent, data: AgentIn, user_id: str) -> None:
             s.exec(delete(AgentBox).where(AgentBox.agent_id == agent.id))
             for bid in set(data.box_ids) & mine:
                 s.add(AgentBox(agent_id=agent.id, box_id=bid))
+        if data.mcp_ids is not None:
+            mine = set(s.exec(select(McpServer.id).where(McpServer.user_id == user_id)).all())
+            s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent.id))
+            for sid in set(data.mcp_ids) & mine:
+                s.add(AgentMcp(agent_id=agent.id, server_id=sid))
         s.commit()
 
 
@@ -167,6 +182,7 @@ def delete_room(room_id: str, user: str = Depends(current_user)):
             raise HTTPException(422, "you need at least one room")
         agent_ids = s.exec(select(Agent.id).where(Agent.room_id == room_id)).all()
         s.exec(delete(AgentBox).where(AgentBox.agent_id.in_(agent_ids)))
+        s.exec(delete(AgentMcp).where(AgentMcp.agent_id.in_(agent_ids)))
         for model in (Message, Task, Agent):
             s.exec(delete(model).where(model.room_id == room_id))
         s.delete(s.get(Room, room_id))
@@ -182,6 +198,8 @@ def state(room_id: str | None = None, user: str = Depends(current_user)):
         boxes = s.exec(select(Box).where(Box.user_id == user)).all()
         docs = s.exec(select(Document).where(Document.user_id == user)).all()
         links = s.exec(select(AgentBox).where(AgentBox.agent_id.in_([a.id for a in agents]))).all()
+        grants = s.exec(select(AgentMcp).where(AgentMcp.agent_id.in_([a.id for a in agents]))).all()
+        servers = s.exec(select(McpServer).where(McpServer.user_id == user).order_by(McpServer.created_at)).all()
         tasks = s.exec(select(Task).where(Task.room_id == room.id).order_by(Task.created_at.desc()).limit(100)).all()
         msgs = s.exec(select(Message).where(Message.room_id == room.id).order_by(Message.created_at.desc()).limit(200)).all()
         me = s.get(User, user)
@@ -189,7 +207,9 @@ def state(room_id: str | None = None, user: str = Depends(current_user)):
     return {
         "room": room.model_dump(mode="json"),
         "agents": [{**a.model_dump(mode="json"), **runtime.states.get(a.id, idle),
-                    "box_ids": [l.box_id for l in links if l.agent_id == a.id]} for a in agents],
+                    "box_ids": [l.box_id for l in links if l.agent_id == a.id],
+                    "mcp_ids": [g.server_id for g in grants if g.agent_id == a.id]} for a in agents],
+        "mcp_servers": [_server_view(x) for x in servers],
         "boxes": [{**b.model_dump(), "documents": [d.model_dump(mode="json") for d in docs if d.box_id == b.id]} for b in boxes],
         "tasks": [t.model_dump(mode="json") for t in tasks],
         "messages": [m.model_dump(mode="json") for m in reversed(msgs)],
@@ -224,6 +244,7 @@ def delete_agent(agent_id: str, user: str = Depends(current_user)):
             child.parent_id = agent.parent_id
             s.add(child)
         s.exec(delete(AgentBox).where(AgentBox.agent_id == agent_id))
+        s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent_id))
         s.delete(s.get(Agent, agent_id))
         s.commit()
     return {"ok": True}
@@ -295,6 +316,71 @@ async def demo(room_id: str | None = None, user: str = Depends(current_user)):
         return {"created": await seed_demo(user, room.id, key)}
     except llm.MissingKey as e:
         raise HTTPException(422, str(e))
+
+
+@app.get("/api/mcp/catalog")
+def mcp_catalog(user: str = Depends(current_user)):
+    return mcp.CATALOG
+
+
+@app.get("/api/mcp")
+def mcp_servers(user: str = Depends(current_user)):
+    with session() as s:
+        servers = s.exec(select(McpServer).where(McpServer.user_id == user).order_by(McpServer.created_at)).all()
+    return [_server_view(x) for x in servers]
+
+
+def _server_view(server: McpServer) -> dict:
+    """Header values (API keys) never leave the server; only their names are shown."""
+    return {"id": server.id, "name": server.name, "url": server.url, "catalog_id": server.catalog_id,
+            "header_names": server.header_names}
+
+
+@app.post("/api/mcp")
+async def add_mcp_server(data: McpIn, user: str = Depends(current_user)):
+    """Add a server from the shelf (catalog_id) or by URL. It is connected to first, so a server that
+    does not work is never saved."""
+    if data.catalog_id:
+        item = next((c for c in mcp.CATALOG if c["id"] == data.catalog_id), None)
+        if not item:
+            raise HTTPException(404, "not on the shelf")
+        name, url = item["name"], item["url"]
+    else:
+        name, url = (data.name or "").strip(), data.url or ""
+        if not name:
+            raise HTTPException(422, "name is required")
+    headers = {k.strip(): v.strip() for k, v in (data.headers or {}).items() if k.strip() and v.strip()}
+    try:
+        server = McpServer(user_id=user, name=name, url=mcp.check_url(url), catalog_id=data.catalog_id,
+                           headers=security.encrypt(json.dumps(headers)) if headers else "", header_names=sorted(headers))
+        tools = await mcp.fetch_tools(server, fresh=True)
+    except mcp.McpError as e:
+        raise HTTPException(422, str(e))
+    with session() as s:
+        s.add(server)
+        s.commit()
+    return {**_server_view(server), "tools": [t.name for t in tools]}
+
+
+@app.post("/api/mcp/{server_id}/test")
+async def test_mcp_server(server_id: str, user: str = Depends(current_user)):
+    server = owned(McpServer, server_id, user)
+    try:
+        return {"tools": [{"name": t.name, "description": (t.description or "")[:200]}
+                          for t in await mcp.fetch_tools(server, fresh=True)]}
+    except mcp.McpError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.delete("/api/mcp/{server_id}")
+def delete_mcp_server(server_id: str, user: str = Depends(current_user)):
+    owned(McpServer, server_id, user)
+    with session() as s:
+        s.exec(delete(AgentMcp).where(AgentMcp.server_id == server_id))
+        s.delete(s.get(McpServer, server_id))
+        s.commit()
+    mcp.forget(server_id)
+    return {"ok": True}
 
 
 @app.get("/api/public")

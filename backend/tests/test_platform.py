@@ -584,5 +584,88 @@ def test_migration_upgrades_a_pre_rooms_database_in_place(tmp_path):
         assert room.name == "Main room"
         assert conn.execute(sa.text("SELECT room_id FROM agent WHERE id = 'a1'")).scalar() == room.id
         assert conn.execute(sa.text("SELECT room_id FROM message WHERE id = 'm1'")).scalar() == room.id
-        assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+        from alembic.script import ScriptDirectory
+        head = ScriptDirectory.from_config(cfg).get_current_head()
+        assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == head  # fully upgraded
         assert conn.execute(sa.text("SELECT depends_on FROM task")).fetchall() == []  # column exists
+
+
+# ------------------------------ MCP tool servers ------------------------------
+
+def _fake_mcp_tools():
+    from langchain_core.tools import StructuredTool
+
+    async def lookup(query: str) -> list:
+        return [{"type": "text", "text": f"MCP-RESULT for {query}"}]  # MCP tools return content blocks
+
+    return [StructuredTool.from_function(coroutine=lookup, name="lookup", description="Look something up.")]
+
+
+def test_mcp_servers_validate_urls_and_never_return_keys(monkeypatch):
+    from app import mcp
+
+    async def fake_fetch(server, fresh=False):
+        return _fake_mcp_tools()
+
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    c = TestClient(app)
+    h = {"X-User": "u-mcp"}
+    give_key("u-mcp")
+    assert c.post("/api/mcp", json={"name": "x", "url": "http://example.com/mcp"}, headers=h).status_code == 422
+    assert c.post("/api/mcp", json={"name": "x", "url": "https://127.0.0.1/mcp"}, headers=h).status_code == 422
+
+    monkeypatch.setattr(mcp, "_is_public", lambda host: True)  # no DNS in tests
+    added = c.post("/api/mcp", json={"name": "Demo Search", "url": "https://mcp.example.com/mcp",
+                                     "headers": {"Authorization": "Bearer secret-123"}}, headers=h).json()
+    assert added["tools"] == ["lookup"] and added["header_names"] == ["Authorization"]
+    assert "secret-123" not in c.get("/api/mcp", headers=h).text
+    assert "secret-123" not in c.get("/api/state", headers=h).text
+    with session() as s:
+        from app.db import McpServer
+        stored = s.get(McpServer, added["id"]).headers
+    assert "secret-123" not in stored and "secret-123" in security.decrypt(stored)
+
+    shelf = c.post("/api/mcp", json={"catalog_id": "parallel-search"}, headers=h).json()
+    assert shelf["url"] == "https://search.parallel.ai/mcp"
+    assert c.get("/api/mcp", headers={"X-User": "someone-else"}).json() == []
+    assert c.delete(f"/api/mcp/{added['id']}", headers={"X-User": "someone-else"}).status_code == 404
+
+
+async def test_only_granted_agents_get_mcp_tools_and_can_call_them(monkeypatch):
+    from app import mcp
+    from app.db import AgentMcp, McpServer
+
+    async def fake_fetch(server, fresh=False):
+        if server.name == "Broken":
+            raise mcp.McpError("Could not reach Broken: ConnectError")
+        return _fake_mcp_tools()
+
+    monkeypatch.setattr(mcp, "fetch_tools", fake_fetch)
+    t = await team("u-mcprun")
+    with session() as s:
+        demo = McpServer(user_id="u-mcprun", name="Demo Search", url="https://mcp.example.com/mcp")
+        broken = McpServer(user_id="u-mcprun", name="Broken", url="https://down.example.com/mcp")
+        s.add_all([demo, broken])
+        s.add_all([AgentMcp(agent_id=t["Quinn"].id, server_id=demo.id), AgentMcp(agent_id=t["Quinn"].id, server_id=broken.id)])
+        s.commit()
+
+    seen = {}
+    default = fake_llm.respond
+
+    def use_mcp(messages, tool_names):
+        system = messages[0]["content"]
+        who = re.match(r"You are (\w+)", system).group(1)
+        seen[who] = (set(tool_names), system)
+        if who == "Quinn" and "demo_search__lookup" in tool_names and messages[-1]["role"] == "user":
+            return fake_llm.call("demo_search__lookup", query="Growth plan price")
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", use_mcp)
+    quinn_ctx = await runtime.run(t["Quinn"], "What does Growth cost?", mode="chat")
+    assert "MCP-RESULT for Growth plan price" in quinn_ctx.text          # the MCP tool ran, its text reached the model
+    tools, system = seen["Quinn"]
+    assert "demo_search__lookup" in tools
+    assert "Could not reach Broken" in system and not any(n.startswith("broken__") for n in tools)  # down server skipped
+
+    await runtime.run(t["Wren"], "What does Growth cost?", mode="chat")
+    assert not any("__" in n for n in seen["Wren"][0])                   # Wren was not granted the server

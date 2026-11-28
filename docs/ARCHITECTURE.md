@@ -127,6 +127,8 @@ autogenerate does not know how to backfill existing rows (see `0002_rooms.py` fo
 | `agent` | agent | name, role, instructions, tier, model override, tools, `parent_id` (reports to), `is_orchestrator` | `user_id`, `room_id` |
 | `box` | knowledge box | name, description | `user_id` |
 | `agentbox` | agent-to-box grant | `agent_id`, `box_id` | via agent and box |
+| `mcpserver` | MCP tool server the user added | name, URL, encrypted auth headers, header names, shelf id | `user_id` |
+| `agentmcp` | agent-to-server grant | `agent_id`, `server_id` | via agent and server |
 | `document` | uploaded file | filename, chunk count, `box_id` | `user_id` |
 | `chunk` | passage of a document | text, `embedding` (float32 bytes), `box_id`, `document_id` | via box |
 | `task` | unit of work | title, brief, status, assignee, creator, `parent_id`, result, handoffs, trace id | `user_id`, `room_id` |
@@ -206,6 +208,30 @@ Raw HTML in model output is never rendered.
 Every step emits `state`, `message` and `task` events over the WebSocket; the floor view is a pure
 function of those events: an agent in the `talking` state walks to its peer's desk.
 
+## Tools from MCP servers
+
+Agents can use tools from any Model Context Protocol server, with the same access model as knowledge
+boxes: you add servers to your account, then grant each agent the ones it may use. Code:
+[backend/app/mcp.py](../backend/app/mcp.py).
+
+- **Adding a server.** From the shelf (servers checked to work with no setup: Parallel and Exa web
+  search today), or any URL with an optional auth header. The server is connected to before it is
+  saved, so a broken URL or key is rejected straight away. Header values are encrypted like the
+  OpenRouter key and never sent back to the browser; only their names are shown.
+- **Only public https servers.** Agents act on untrusted text, so a server URL may not point at a
+  private or local address. Running local (stdio) MCP programs is not offered: on a shared server that
+  would mean running arbitrary code.
+- **At run time** each granted server's tools are loaded with `langchain-mcp-adapters` as LangChain
+  tools (cached a few minutes), renamed `<server>__<tool>` so two servers can both have a `search`,
+  and wrapped into the same `Tool` shape as the built-in tools. The agent graph treats them alike.
+- **A server that is down never stops the agent.** Its tools are left out of that run and the agent's
+  prompt says so, so it can tell the user instead of guessing.
+- **Results** arrive as MCP content blocks; their text is passed to the model, truncated past 12,000
+  characters.
+
+Still to come in this area: approval before tools that send or spend (LangGraph `interrupt()`), and
+per-user OAuth for servers like Gmail or Slack, which need a sign-in rather than a key.
+
 ## Failure and resume
 
 - **Transient errors retry automatically.** Network failures, timeouts, rate limits and provider
@@ -238,12 +264,11 @@ simulated restart.
 | Missions run in the web process (checkpointed, resumed on restart) | several web servers, or long missions | a worker process taking missions from a queue; the mission graph is already the unit of work |
 | Live events through an in-memory WebSocket hub | more than one server | Redis pub/sub |
 | Router trains on demand (button) | steady traffic | retrain on a schedule; pool anonymised data across users for cold start |
-| Three built-in optional tools | users need their own systems | MCP client: let users attach MCP servers per agent |
 
 ## Ideas that would make it more impressive
 
-- **MCP tool marketplace**: users attach any MCP server (CRM, calendar, email) to an agent. Highest
-  value per line of code, and a strong talking point.
+- **Browse the MCP registry**: search the official MCP Registry from inside the app and add a server in
+  one click, instead of pasting its URL.
 - **Council mode**: fan the same question out to several agents on different models, have them
   critique each other, and let the orchestrator synthesize. The fan-out/fan-in machinery already exists.
 - **Human-in-the-loop approvals**: a task state `needs_approval` for risky tools (send email, spend money).

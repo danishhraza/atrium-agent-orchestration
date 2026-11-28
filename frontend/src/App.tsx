@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
-  api, connect, type Agent, type Box, type Config, type Event, type Message, type Model, type RoomInfo, type RouterStats,
-  type Settings, type StatRow, type Task,
+  api, connect, type Agent, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
+  type RouterStats, type Settings, type ShelfItem, type StatRow, type Task,
 } from "./api";
 import Markdown from "./Markdown";
 import Room, { type Packet } from "./Room";
@@ -72,6 +72,7 @@ function RoomMenu({ rooms, current, onSwitch, run, onError }: {
 export default function App({ account }: { account: ReactNode }) {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [boxes, setBoxes] = useState<Box[]>([]);
+  const [servers, setServers] = useState<McpServer[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -100,7 +101,7 @@ export default function App({ account }: { account: ReactNode }) {
       rememberRoom(s.room.id);
       setRoom(s.room);
       api.rooms().then(setRooms).catch(() => {});
-      setAgents(s.agents); setBoxes(s.boxes); setTasks(s.tasks); setMessages(s.messages);
+      setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setTasks(s.tasks); setMessages(s.messages);
       setSettings(s.settings); setConfig(s.config);
       setSelected((cur) => (cur && s.agents.some((a) => a.id === cur) ? cur : s.agents.find((a) => a.is_orchestrator)?.id ?? null));
       setError("");
@@ -182,10 +183,10 @@ export default function App({ account }: { account: ReactNode }) {
       </aside>
 
       {editing && config && settings && (
-        <AgentEditor agent={editing === "new" ? null : editing} roomId={room?.id ?? ""} agents={agents} boxes={boxes} config={config}
+        <AgentEditor agent={editing === "new" ? null : editing} roomId={room?.id ?? ""} agents={agents} boxes={boxes} servers={servers} config={config}
                      tiers={settings.tiers} onClose={() => setEditing(null)} run={run} />
       )}
-      {showSettings && settings && <SettingsModal settings={settings} onClose={() => setShowSettings(false)} run={run} />}
+      {showSettings && settings && <SettingsModal settings={settings} servers={servers} onClose={() => setShowSettings(false)} run={run} />}
     </div>
   );
 }
@@ -329,15 +330,15 @@ function Knowledge({ boxes, agents, run }: { boxes: Box[]; agents: Agent[]; run:
   );
 }
 
-function AgentEditor({ agent, roomId, agents, boxes, config, tiers, onClose, run }: {
-  agent: Agent | null; roomId: string; agents: Agent[]; boxes: Box[]; config: Config; tiers: Record<string, string>; onClose: () => void; run: Run;
+function AgentEditor({ agent, roomId, agents, boxes, servers, config, tiers, onClose, run }: {
+  agent: Agent | null; roomId: string; agents: Agent[]; boxes: Box[]; servers: McpServer[]; config: Config; tiers: Record<string, string>; onClose: () => void; run: Run;
 }) {
   const [f, setF] = useState({
     name: agent?.name ?? "", role: agent?.role ?? "", instructions: agent?.instructions ?? "", tier: agent?.tier ?? "auto",
-    model: agent?.model ?? "", parent_id: agent?.parent_id ?? "", tools: agent?.tools ?? [], box_ids: agent?.box_ids ?? [],
+    model: agent?.model ?? "", parent_id: agent?.parent_id ?? "", tools: agent?.tools ?? [], box_ids: agent?.box_ids ?? [], mcp_ids: agent?.mcp_ids ?? [],
   });
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((cur) => ({ ...cur, [k]: v }));
-  const toggle = (k: "tools" | "box_ids", v: string) => set(k, f[k].includes(v) ? f[k].filter((x) => x !== v) : [...f[k], v]);
+  const toggle = (k: "tools" | "box_ids" | "mcp_ids", v: string) => set(k, f[k].includes(v) ? f[k].filter((x) => x !== v) : [...f[k], v]);
   const orch = agent?.is_orchestrator;
   const save = () => { run(() => api.saveAgent(agent?.id ?? null, agent ? f : { ...f, room_id: roomId })); onClose(); };
 
@@ -377,6 +378,12 @@ function AgentEditor({ agent, roomId, agents, boxes, config, tiers, onClose, run
             <label key={b.id} className="check"><input type="checkbox" checked={f.box_ids.includes(b.id)} onChange={() => toggle("box_ids", b.id)} />{b.name}</label>
           ))}
         </fieldset>
+        <fieldset><legend>Tool servers (MCP)</legend>
+          {servers.length === 0 && <small>Add a server (web search, for example) in Settings first.</small>}
+          {servers.map((s) => (
+            <label key={s.id} className="check"><input type="checkbox" checked={f.mcp_ids.includes(s.id)} onChange={() => toggle("mcp_ids", s.id)} />{s.name}</label>
+          ))}
+        </fieldset>
         <div className="actions">
           {agent && !orch && <button className="danger" onClick={() => { if (confirm(`Delete ${agent.name}?`)) { run(() => api.deleteAgent(agent.id)); onClose(); } }}>Delete</button>}
           <span className="grow" />
@@ -405,7 +412,68 @@ function StatTable({ title, rows }: { title: string; rows: StatRow[] }) {
   );
 }
 
-function SettingsModal({ settings, onClose, run }: { settings: Settings; onClose: () => void; run: Run }) {
+function McpSection({ servers, run }: { servers: McpServer[]; run: Run }) {
+  const [shelf, setShelf] = useState<ShelfItem[]>([]);
+  const [custom, setCustom] = useState({ name: "", url: "", header: "Authorization", value: "" });
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api.mcpShelf().then(setShelf).catch(() => {}); }, []);
+
+  const add = async (data: Parameters<typeof api.addMcp>[0]) => {
+    setBusy(true); setNote("Connecting…");
+    try {
+      const s = await api.addMcp(data);
+      setNote(`Added ${s.name}: ${s.tools.length} tool${s.tools.length === 1 ? "" : "s"} (${s.tools.join(", ")}). Give it to agents in their editor.`);
+      setCustom({ name: "", url: "", header: "Authorization", value: "" });
+      await run(async () => {});
+    } catch (e) { setNote((e as Error).message); }
+    setBusy(false);
+  };
+  const test = async (s: McpServer) => {
+    setNote(`Checking ${s.name}…`);
+    try { const r = await api.testMcp(s.id); setNote(`${s.name} is up: ${r.tools.map((t) => t.name).join(", ")}`); }
+    catch (e) { setNote((e as Error).message); }
+  };
+  const installed = new Set(servers.map((s) => s.catalog_id));
+
+  return (
+    <>
+      <h3>Tool servers (MCP)</h3>
+      <p className="help">Give agents tools from any MCP server: web search, your CRM, your calendar. Add a server here, then tick
+        it in each agent's editor. Agents only see tools from servers you give them.</p>
+      {shelf.map((c) => (
+        <div key={c.id} className="row">
+          <span className="grow"><b>{c.name}</b> <small>{c.description}</small></span>
+          <button disabled={busy || installed.has(c.id)} onClick={() => add({ catalog_id: c.id })}>{installed.has(c.id) ? "Added" : "Add"}</button>
+        </div>
+      ))}
+      <div className="cols">
+        <label>Name<input value={custom.name} onChange={(e) => setCustom({ ...custom, name: e.target.value })} placeholder="My CRM" /></label>
+        <label>Server URL <small>https, streamable HTTP</small>
+          <input value={custom.url} onChange={(e) => setCustom({ ...custom, url: e.target.value })} placeholder="https://…/mcp" /></label>
+      </div>
+      <div className="cols">
+        <label>Auth header <small>optional</small><input value={custom.header} onChange={(e) => setCustom({ ...custom, header: e.target.value })} /></label>
+        <label>Header value <small>stored encrypted</small>
+          <input type="password" autoComplete="off" value={custom.value} onChange={(e) => setCustom({ ...custom, value: e.target.value })} placeholder="Bearer …" /></label>
+      </div>
+      <div className="row"><span className="grow" />
+        <button disabled={busy || !custom.name.trim() || !custom.url.trim()}
+                onClick={() => add({ name: custom.name, url: custom.url, headers: custom.value ? { [custom.header]: custom.value } : undefined })}>Add server</button>
+      </div>
+      {servers.map((s) => (
+        <div key={s.id} className="row">
+          <span className="grow"><b>{s.name}</b> <small>{s.url}{s.header_names.length > 0 && ` · ${s.header_names.join(", ")} set`}</small></span>
+          <button onClick={() => test(s)}>Test</button>
+          <button className="danger" onClick={() => confirm(`Remove ${s.name}? Agents lose its tools.`) && run(() => api.deleteMcp(s.id))}>Remove</button>
+        </div>
+      ))}
+      {note && <p className="help">{note}</p>}
+    </>
+  );
+}
+
+function SettingsModal({ settings, servers, onClose, run }: { settings: Settings; servers: McpServer[]; onClose: () => void; run: Run }) {
   const [key, setKey] = useState("");
   const [tiers, setTiers] = useState(settings.tiers);
   const [models, setModels] = useState<Model[]>([]);
@@ -455,6 +523,8 @@ function SettingsModal({ settings, onClose, run }: { settings: Settings; onClose
           ))}
         </div>
         <div className="row"><span className="grow" /><button onClick={saveTiers}>Save models</button></div>
+
+        <McpSection servers={servers} run={run} />
 
         <h3>Quality scoring and routing</h3>
         <label className="check block">

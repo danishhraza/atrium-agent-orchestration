@@ -11,6 +11,7 @@ export interface Agent {
   parent_id: string | null;
   is_orchestrator: boolean;
   box_ids: string[];
+  mcp_ids: string[];
   state: AgentState;
   detail: string;
   peer: string | null;
@@ -63,7 +64,10 @@ export interface StatRow { key: string; runs: number; judged: number; avg_score:
 export interface RouterStats { by_tier: StatRow[]; by_router: StatRow[]; trained_tiers: Record<string, number>; usable: boolean; min_samples: number }
 export interface TrainResult { samples: number; tiers_trained: string[]; usable: boolean }
 
-export interface State { room: RoomInfo; agents: Agent[]; boxes: Box[]; tasks: Task[]; messages: Message[]; settings: Settings; config: Config }
+export interface McpServer { id: string; name: string; url: string; catalog_id: string | null; header_names: string[] }
+export interface ShelfItem { id: string; name: string; url: string; description: string; docs: string }
+
+export interface State { room: RoomInfo; agents: Agent[]; boxes: Box[]; mcp_servers: McpServer[]; tasks: Task[]; messages: Message[]; settings: Settings; config: Config }
 
 export type Event =
   | { type: "state"; agent_id: string; state: AgentState; detail: string; peer: string | null }
@@ -117,6 +121,11 @@ export const api = {
   models: () => req<Model[]>("GET", "/models"),
   routerStats: () => req<RouterStats>("GET", "/router"),
   trainRouter: () => req<TrainResult>("POST", "/router/train"),
+  mcpShelf: () => req<ShelfItem[]>("GET", "/mcp/catalog"),
+  addMcp: (data: { catalog_id?: string; name?: string; url?: string; headers?: Record<string, string> }) =>
+    req<McpServer & { tools: string[] }>("POST", "/mcp", data),
+  testMcp: (id: string) => req<{ tools: { name: string; description: string }[] }>("POST", `/mcp/${id}/test`),
+  deleteMcp: (id: string) => req("DELETE", `/mcp/${id}`),
 };
 
 /** Live event stream; reconnects on drop (with a fresh token) and calls onOpen so the caller can resync. */

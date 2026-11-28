@@ -20,7 +20,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, convert_to_mess
 from langgraph.config import get_config
 from sqlmodel import or_, select
 
-from . import engine, llm, rag, router, telemetry
+from . import engine, llm, mcp, rag, router, telemetry
 from .config import settings
 from .db import Agent, Message, RunLog, Task, new_id, now, session
 from .judge import judge
@@ -172,6 +172,10 @@ class Runtime:
         boxes = rag.allowed_boxes(agent.id)
         has_reports = any(a.parent_id == agent.id for a in team)
         tools = {t.name: t for t in tools_for(agent, mode, depth, bool(boxes), has_reports)}
+        server_notes = []
+        if mode != "synthesize":  # tools from the MCP servers this agent was granted
+            mcp_tools, server_notes = await mcp.tools_for_agent(agent.id)
+            tools |= {t.name: t for t in mcp_tools}
         creds = llm.creds(agent.user_id)  # raises llm.MissingKey if the user has not added a key
         seed = f"{task.id}:{mode}:{agent.id}" if task else None
         model, tier, routed_by = router.pick(agent, text, creds, seed=seed)
@@ -182,7 +186,9 @@ class Runtime:
         ctx = Ctx(rt=self, creds=creds, agent=agent, text=text, mode=mode, task=task, mission_id=mission_id, depth=depth)
         context = engine.AgentContext(rt=self, ctx=ctx, chat=chat, model=model, tools=tools)
         start = {
-            "messages": [SystemMessage(self._system_prompt(agent, mode, team, boxes)), *convert_to_messages(list(history)),
+            "messages": [SystemMessage(self._system_prompt(agent, mode, team, boxes) + "".join(
+                             f"\n\nNote: {n} Its tools are unavailable for this run." for n in server_notes)),
+                         *convert_to_messages(list(history)),
                          HumanMessage(text)],
             "steps": 0, "handed_off": False, "spawned": [], "usage": {"input": 0, "output": 0, "cost": 0.0},
         }

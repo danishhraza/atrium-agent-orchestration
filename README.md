@@ -11,6 +11,8 @@ to each other to talk.
 - **One point of contact**: ask Jarvis for anything, including "what's everyone working on?" and
   "what did Eli tell Wren?". Or message any agent directly for a single reply.
 - **Real teamwork**: agents delegate, hand off tasks, and consult each other. Every exchange is logged.
+- **Tools from any MCP server**: give agents web search (free, from the built-in shelf) or any MCP server
+  by URL. Like knowledge boxes, each agent only gets the servers you grant it.
 - **Selective RAG**: upload files into knowledge boxes; an agent can only search boxes it is assigned.
 - **Bring your own key**: each user signs in (Clerk) and adds their own OpenRouter key, stored
   encrypted. Any tool-capable OpenRouter model can back any tier.
@@ -97,6 +99,7 @@ backend/app/runtime.py     entry points into the graphs, live events, task rows,
 backend/app/router.py      heuristic and learned difficulty routers
 backend/app/tools.py       tool registry: optional, knowledge, collaboration
 backend/app/rag.py         knowledge boxes and access-filtered retrieval
+backend/app/mcp.py         MCP tool servers: shelf, connection, per-agent access
 backend/app/llm.py         OpenRouter via LangChain ChatOpenAI, per-user credentials, cost
 backend/app/security.py    Clerk token verification, API-key encryption
 backend/app/telemetry.py   Langfuse wrapper

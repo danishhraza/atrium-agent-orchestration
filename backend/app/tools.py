@@ -47,9 +47,12 @@ class Tool:
     params: dict
     required: list[str]
     fn: Callable[..., Awaitable[str]]
+    raw_spec: dict | None = None  # a ready-made OpenAI tool spec (MCP tools bring their own schema)
 
     @property
     def spec(self) -> dict:
+        if self.raw_spec:
+            return self.raw_spec
         return {"type": "function", "function": {
             "name": self.name, "description": self.description,
             "parameters": {"type": "object", "properties": self.params, "required": self.required},

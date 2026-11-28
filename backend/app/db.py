@@ -72,6 +72,23 @@ class AgentBox(SQLModel, table=True):
     box_id: str = Field(primary_key=True)
 
 
+class McpServer(SQLModel, table=True):
+    """An MCP tool server the user added. Agents use its tools only if granted it (AgentMcp)."""
+    id: str = Field(default_factory=new_id, primary_key=True)
+    user_id: str = Field(index=True)
+    name: str
+    url: str
+    headers: str = ""               # encrypted JSON of auth headers (security.encrypt); never sent to the client
+    header_names: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
+    catalog_id: str | None = None   # set when added from the shelf
+    created_at: datetime = Field(default_factory=now)
+
+
+class AgentMcp(SQLModel, table=True):
+    agent_id: str = Field(primary_key=True)
+    server_id: str = Field(primary_key=True)
+
+
 class Document(SQLModel, table=True):
     id: str = Field(default_factory=new_id, primary_key=True)
     user_id: str = Field(index=True)
