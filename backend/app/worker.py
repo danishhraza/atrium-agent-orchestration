@@ -33,6 +33,7 @@ async def main() -> None:
     init_db()
     await bus.connect(settings.redis_url)
     runtime.role = "worker"
+    runtime.loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

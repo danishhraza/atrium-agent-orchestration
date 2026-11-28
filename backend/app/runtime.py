@@ -78,6 +78,7 @@ class Runtime:
         self.active: dict[str, int] = {}             # agent_id -> runs in flight
         self.locks: dict[str, asyncio.Lock] = {}     # one task at a time per agent
         self.mission_locks: dict[str, asyncio.Lock] = {}  # one graph run at a time per mission thread
+        self.loop: asyncio.AbstractEventLoop | None = None  # the server's event loop, set at startup
         self.role = "single"  # single: API and missions here | web: queue missions for workers | worker
         self.sockets: dict[str, set] = {}            # user_id -> websockets
         self.bg: set[asyncio.Task] = set()
@@ -123,11 +124,21 @@ class Runtime:
         except Exception:
             self.sockets.get(user_id, set()).discard(ws)
 
-    def _bg(self, coro, fresh_context: bool = False) -> asyncio.Task:
+    def _bg(self, coro, fresh_context: bool = False) -> asyncio.Task | None:
         # fresh_context: background work must start its own Langfuse trace instead of
         # nesting under whichever trace happened to schedule it.
         ctx = contextvars.Context() if fresh_context else None
-        t = asyncio.get_running_loop().create_task(coro, context=ctx)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Called from a worker thread (FastAPI runs plain `def` routes in a thread pool): hand the
+            # work to the server's event loop instead of failing.
+            if self.loop is None or self.loop.is_closed():
+                coro.close()
+                return None
+            self.loop.call_soon_threadsafe(lambda: self._bg(coro, fresh_context))
+            return None
+        t = loop.create_task(coro, context=ctx)
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
         return t
@@ -279,13 +290,22 @@ class Runtime:
     # ------------------------------ user-facing entry point ------------------------------
 
     def _history(self, user_id: str, agent_id: str, limit: int = 12) -> list[dict]:
+        """The recent conversation with this agent, sent as context with each new message. It starts
+        after the latest "new conversation" marker, so earlier messages are not sent."""
         with session() as s:
-            msgs = s.exec(select(Message).where(
-                Message.user_id == user_id, Message.kind.in_(["chat", "report"]),
-                or_((Message.sender == "user") & (Message.recipient == agent_id),
-                    (Message.sender == agent_id) & (Message.recipient == "user")),
-            ).order_by(Message.created_at.desc()).limit(limit)).all()
+            between = or_((Message.sender == "user") & (Message.recipient == agent_id),
+                          (Message.sender == agent_id) & (Message.recipient == "user"))
+            started = s.exec(select(Message.created_at).where(Message.user_id == user_id, Message.kind == "reset", between)
+                             .order_by(Message.created_at.desc())).first()
+            query = select(Message).where(Message.user_id == user_id, Message.kind.in_(["chat", "report"]), between)
+            if started:
+                query = query.where(Message.created_at > started)
+            msgs = s.exec(query.order_by(Message.created_at.desc()).limit(limit)).all()
         return [{"role": "user" if m.sender == "user" else "assistant", "content": m.content} for m in reversed(msgs)]
+
+    def new_conversation(self, agent: Agent) -> Message:
+        """Start a fresh conversation with this agent: earlier messages stay visible but are no longer sent."""
+        return self.say(agent, "user", agent.id, "reset", "New conversation")
 
     async def chat(self, agent: Agent, content: str) -> Message:
         """The user messages any agent and gets one reply. Work the agent delegates runs as a mission

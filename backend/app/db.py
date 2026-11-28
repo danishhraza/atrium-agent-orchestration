@@ -6,8 +6,9 @@ Knowledge boxes, the API key and the learned router belong to the user, so they 
 Schema changes go through Alembic (backend/migrations); see init_db().
 """
 import os
+import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import JSON, Boolean, Column, Integer, LargeBinary, false
 from sqlalchemy.exc import IntegrityError
@@ -20,8 +21,21 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+_last_now = datetime.min.replace(tzinfo=timezone.utc)
+_now_lock = threading.Lock()
+
+
 def now() -> datetime:
-    return datetime.now(timezone.utc)
+    """The current time, strictly increasing within this process. The system clock can return the same
+    value twice (coarse on some platforms), and rows are ordered by these timestamps, so a message written
+    a moment after another must never sort before it."""
+    global _last_now
+    with _now_lock:
+        t = datetime.now(timezone.utc)
+        if t <= _last_now:
+            t = _last_now + timedelta(microseconds=1)
+        _last_now = t
+        return t
 
 
 class User(SQLModel, table=True):
@@ -196,10 +210,20 @@ class RouterModel(SQLModel, table=True):
 
 os.makedirs(settings.data_dir, exist_ok=True)
 _sqlite = settings.db_url.startswith("sqlite")
-engine = create_engine(settings.db_url, pool_pre_ping=True,
-                       # prepare_threshold=None: no server-side prepared statements, so pooled
-                       # Postgres connections (Supabase/Neon poolers) work too.
-                       connect_args={"check_same_thread": False} if _sqlite else {"prepare_threshold": None})
+engine = create_engine(
+    settings.db_url,
+    # No "is it alive?" ping on every checkout: that is a full round trip each time, which adds up fast
+    # against a distant database. Connections are replaced after five minutes instead, before idle-timeouts.
+    pool_pre_ping=False, pool_recycle=300,
+    # prepare_threshold=None: no server-side prepared statements, so pooled Postgres connections
+    # (Supabase/Neon poolers) work too.
+    connect_args={"check_same_thread": False} if _sqlite else {"prepare_threshold": None},
+    # Room for the page's parallel reads (11) with spare: connections beyond pool_size are opened and closed
+    # on every use, and opening one costs a TLS handshake, several round trips.
+    **({} if _sqlite else {"pool_size": 20, "max_overflow": 10}),
+)
+# Reads run without a transaction: no BEGIN / ROLLBACK round trips around a single SELECT.
+_read_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
 
 
 BASELINE = "0001"  # the schema as it was before migrations existed (created by SQLModel.create_all)
@@ -229,8 +253,30 @@ def session() -> Session:
     return Session(engine, expire_on_commit=False)
 
 
+def reader() -> Session:
+    """A session for reads only (autocommit). Use session() for anything that writes."""
+    return Session(_read_engine, expire_on_commit=False)
+
+
+_known_users: dict[str, Room] = {}  # users whose account and first room exist, so we skip re-checking
+
+
+def forget_user(user_id: str) -> None:
+    """Call when a user's rooms change in a way that may remove their first room."""
+    _known_users.pop(user_id, None)
+
+
 def ensure_user(user_id: str) -> Room:
-    """Create the user and their first room on first sight. Returns their oldest room."""
+    """Create the user and their first room on first sight. Returns their oldest room.
+    Runs on every request, so it is answered from memory once the user is known."""
+    if user_id in _known_users:
+        return _known_users[user_id]
+    room = _ensure_user(user_id)
+    _known_users[user_id] = room
+    return room
+
+
+def _ensure_user(user_id: str) -> Room:
     with session() as s:
         if not s.get(User, user_id):
             s.add(User(id=user_id))

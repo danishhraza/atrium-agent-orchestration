@@ -110,6 +110,7 @@ export const api = {
   createRoom: (name: string) => req<RoomInfo>("POST", "/rooms", { name }),
   renameRoom: (id: string, name: string) => req<RoomInfo>("PATCH", `/rooms/${id}`, { name }),
   deleteRoom: (id: string) => req("DELETE", `/rooms/${id}`),
+  newConversation: (agentId: string) => req<Message>("POST", `/agents/${agentId}/new-conversation`),
   chat: (agent_id: string, content: string) => req<Message>("POST", "/chat", { agent_id, content }),
   saveAgent: (id: string | null, data: Partial<Agent> & { room_id?: string }) =>
     id ? req<Agent>("PATCH", `/agents/${id}`, data) : req<Agent>("POST", "/agents", data),

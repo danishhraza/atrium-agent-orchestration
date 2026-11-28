@@ -93,6 +93,7 @@ export default function App({ account }: { account: ReactNode }) {
   const refresh = useCallback(async () => {
     try {
       let s;
+      const rooms = api.rooms();  // in parallel with the state, not after it
       try {
         s = await api.state(roomId.current);
       } catch {  // the remembered room was deleted (or belongs to another login): fall back to the first room
@@ -102,7 +103,7 @@ export default function App({ account }: { account: ReactNode }) {
       roomId.current = s.room.id;
       rememberRoom(s.room.id);
       setRoom(s.room);
-      api.rooms().then(setRooms).catch(() => {});
+      rooms.then(setRooms).catch(() => {});
       setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setApprovals(s.approvals); setTasks(s.tasks); setMessages(s.messages);
       setSettings(s.settings); setConfig(s.config);
       setSelected((cur) => (cur && s.agents.some((a) => a.id === cur) ? cur : s.agents.find((a) => a.is_orchestrator)?.id ?? null));
@@ -233,8 +234,9 @@ function Chat({ agent, messages, stream, onError, langfuse }: {
   const [busy, setBusy] = useState(false);
   const [rated, setRated] = useState<Record<string, number>>({});
   const end = useRef<HTMLDivElement>(null);
-  const thread = messages.filter((m) =>
+  const thread = messages.filter((m) => (m.kind === "reset" && m.recipient === agent.id) ||
     (m.sender === "user" && m.recipient === agent.id) || (m.sender === agent.id && m.recipient === "user"));
+  const lastReset = thread.map((m) => m.kind).lastIndexOf("reset");  // messages before it are not sent as context
   // Braces matter: scrollIntoView returns a Promise in newer Chromium, and an effect must not return one.
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [thread.length, agent.id, stream.length]);
 
@@ -252,7 +254,15 @@ function Chat({ agent, messages, stream, onError, langfuse }: {
 
   return (
     <section className="chat">
-      <div className="who"><b>{agent.name}</b><span>{agent.role}</span></div>
+      <div className="who">
+        <div className="whohead">
+          <b>{agent.name}</b>
+          <button className="newchat" disabled={busy || thread.length === 0 || thread[thread.length - 1].kind === "reset"}
+                  title="Start fresh: earlier messages stay here but are no longer sent to the agent"
+                  onClick={() => api.newConversation(agent.id).catch((e) => onError(e.message))}>New conversation</button>
+        </div>
+        <span>{agent.role}</span>
+      </div>
       <div className="thread">
         {thread.length === 0 && (
           <p className="empty">
@@ -261,8 +271,12 @@ function Chat({ agent, messages, stream, onError, langfuse }: {
               : `Message ${agent.name} directly for a single reply.`}
           </p>
         )}
-        {thread.map((m) => (
-          <div key={m.id} className={`msg ${m.sender === "user" ? "me" : ""} ${m.kind}`}>
+        {thread.map((m, i) => m.kind === "reset" ? (
+          <div key={m.id} className="divider" role="separator">
+            New conversation{i === lastReset && <small>: {agent.name} doesn't see the messages above</small>}
+          </div>
+        ) : (
+          <div key={m.id} className={`msg ${m.sender === "user" ? "me" : ""} ${m.kind} ${i < lastReset ? "old" : ""}`}>
             {m.kind === "report" && <div className="label">final report</div>}
             {m.sender === "user" ? m.content : <Markdown text={m.content} />}
             {m.sender !== "user" && langfuse && m.trace_id && (

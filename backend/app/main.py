@@ -19,7 +19,7 @@ from .ops import rate_limit
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
-                 ensure_user, init_db, orchestrator, session)
+                 ensure_user, forget_user, init_db, orchestrator, reader, session)
 from .runtime import runtime
 from .seed import seed_demo
 from .tools import OPTIONAL
@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set ATRIUM_CLERK_PUBLISHABLE_KEY, or ATRIUM_DEV_AUTH=1 for local development.")
     security.encrypt("startup-check")  # fail now, not on first key save, if ATRIUM_SECRET_KEY is missing
     init_db()
+    runtime.loop = asyncio.get_running_loop()
     listener = None
     if settings.redis_url:  # split mode: workers run missions; this process serves the API and live events
         await bus.connect(settings.redis_url)
@@ -82,7 +83,7 @@ def current_user(user: str = Depends(security.current_user)) -> str:
 
 
 def owned(model, id_: str, user_id: str):
-    with session() as s:
+    with reader() as s:
         obj = s.get(model, id_)
     if not obj or obj.user_id != user_id:
         raise HTTPException(404, f"{model.__name__} not found")
@@ -190,10 +191,11 @@ def room_of(room_id: str | None, user: str) -> Room:
 
 
 @app.get("/api/rooms")
-def list_rooms(user: str = Depends(current_user)):
-    with session() as s:
-        rooms = s.exec(select(Room).where(Room.user_id == user).order_by(Room.created_at)).all()
-        counts = dict(s.exec(select(Agent.room_id, func.count()).where(Agent.user_id == user).group_by(Agent.room_id)).all())
+async def list_rooms(user: str = Depends(current_user)):
+    rooms, counts = await asyncio.gather(
+        _read(lambda s: s.exec(select(Room).where(Room.user_id == user).order_by(Room.created_at)).all()),
+        _read(lambda s: dict(s.exec(select(Agent.room_id, func.count()).where(Agent.user_id == user).group_by(Agent.room_id)).all())),
+    )
     return [{**r.model_dump(mode="json"), "agents": counts.get(r.id, 0)} for r in rooms]
 
 
@@ -228,24 +230,38 @@ def delete_room(room_id: str, user: str = Depends(current_user)):
             s.exec(delete(model).where(model.room_id == room_id))
         s.delete(s.get(Room, room_id))
         s.commit()
+    forget_user(user)  # it may have been the user's first room
     return {"ok": True}
+
+
+async def _read(query):
+    """Run one read in a worker thread on its own connection, so several can run at the same time:
+    the page waits for the slowest read instead of the sum of all of them."""
+    def work():
+        with reader() as s:
+            return query(s)
+    return await asyncio.to_thread(work)
 
 
 @app.get("/api/state")
 async def state(room_id: str | None = None, user: str = Depends(current_user)):
-    room = room_of(room_id, user)
-    with session() as s:
-        agents = s.exec(select(Agent).where(Agent.room_id == room.id).order_by(Agent.created_at)).all()
-        boxes = s.exec(select(Box).where(Box.user_id == user)).all()
-        docs = s.exec(select(Document).where(Document.user_id == user)).all()
-        links = s.exec(select(AgentBox).where(AgentBox.agent_id.in_([a.id for a in agents]))).all()
-        grants = s.exec(select(AgentMcp).where(AgentMcp.agent_id.in_([a.id for a in agents]))).all()
-        servers = s.exec(select(McpServer).where(McpServer.user_id == user).order_by(McpServer.created_at)).all()
-        approvals = s.exec(select(Approval).where(Approval.room_id == room.id, Approval.status == "pending")
-                           .order_by(Approval.created_at)).all()
-        tasks = s.exec(select(Task).where(Task.room_id == room.id).order_by(Task.created_at.desc()).limit(100)).all()
-        msgs = s.exec(select(Message).where(Message.room_id == room.id).order_by(Message.created_at.desc()).limit(200)).all()
-        me = s.get(User, user)
+    rid = room_id or ensure_user(user).id
+    (room, agents, boxes, docs, links, grants, servers, approvals, tasks, msgs, me) = await asyncio.gather(
+        _read(lambda s: s.get(Room, rid)),
+        _read(lambda s: s.exec(select(Agent).where(Agent.room_id == rid).order_by(Agent.created_at)).all()),
+        _read(lambda s: s.exec(select(Box).where(Box.user_id == user)).all()),
+        _read(lambda s: s.exec(select(Document).where(Document.user_id == user)).all()),
+        _read(lambda s: s.exec(select(AgentBox).join(Agent, Agent.id == AgentBox.agent_id).where(Agent.room_id == rid)).all()),
+        _read(lambda s: s.exec(select(AgentMcp).join(Agent, Agent.id == AgentMcp.agent_id).where(Agent.room_id == rid)).all()),
+        _read(lambda s: s.exec(select(McpServer).where(McpServer.user_id == user).order_by(McpServer.created_at)).all()),
+        _read(lambda s: s.exec(select(Approval).where(Approval.room_id == rid, Approval.status == "pending")
+                               .order_by(Approval.created_at)).all()),
+        _read(lambda s: s.exec(select(Task).where(Task.room_id == rid).order_by(Task.created_at.desc()).limit(100)).all()),
+        _read(lambda s: s.exec(select(Message).where(Message.room_id == rid).order_by(Message.created_at.desc()).limit(200)).all()),
+        _read(lambda s: s.get(User, user)),
+    )
+    if not room or room.user_id != user:  # checked after the parallel reads; nothing is returned before it
+        raise HTTPException(404, "Room not found")
     idle = {"state": "idle", "detail": "", "peer": None}
     live = await bus.get_states([a.id for a in agents]) if bus.enabled() else runtime.states  # workers' states via Redis
     return {
@@ -331,6 +347,11 @@ async def upload(box_id: str, file: UploadFile, user: str = Depends(current_user
         raise HTTPException(422, str(e))
     except httpx.HTTPError as e:
         raise HTTPException(502, f"Embedding request to OpenRouter failed: {e}")
+
+
+@app.post("/api/agents/{agent_id}/new-conversation")
+async def new_conversation(agent_id: str, user: str = Depends(current_user)):
+    return runtime.new_conversation(owned(Agent, agent_id, user))
 
 
 @app.post("/api/chat", dependencies=[Depends(rate_limit("chat", lambda: settings.chat_per_minute, 60))])

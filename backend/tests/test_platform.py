@@ -1059,3 +1059,54 @@ def test_ui_page_is_never_stale_and_hashed_assets_cache_forever():
     assert page.headers["cache-control"] == "no-cache"
     asset = re.search(r'/(assets/[^"]+\.js)', page.text).group(1)
     assert c.get(f"/{asset}").headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+async def test_a_new_conversation_stops_sending_earlier_messages(monkeypatch):
+    t = await team("u-reset")
+    seen = []
+    monkeypatch.setattr(fake_llm, "respond", lambda m, tools: (seen.append([x["content"] for x in m if x["role"] != "system"]),
+                                                               fake_llm.say("ok"))[1])
+    await runtime.chat(t["Quinn"], "first question about Growth pricing")
+    await runtime.chat(t["Quinn"], "second question")
+    assert "first question about Growth pricing" in seen[-1]          # context carried over
+
+    c = TestClient(app)
+    assert c.post(f"/api/agents/{t['Quinn'].id}/new-conversation", headers={"X-User": "u-reset"}).json()["kind"] == "reset"
+    await runtime.chat(t["Quinn"], "fresh start")
+    assert seen[-1] == ["fresh start"]                                 # nothing before the marker is sent
+    await runtime.chat(t["Quinn"], "follow-up")
+    assert seen[-1] == ["fresh start", "ok", "follow-up"]              # the new conversation builds up again
+
+
+def test_timestamps_never_repeat_so_messages_keep_their_order():
+    from app.db import now
+    stamps = [now() for _ in range(2000)]
+    assert all(a < b for a, b in zip(stamps, stamps[1:]))
+
+
+async def test_events_from_a_worker_thread_still_reach_the_browser():
+    """Plain `def` routes run in a thread pool, with no event loop; their live events must still arrive."""
+    import threading
+
+    class Socket:
+        def __init__(self):
+            self.events = []
+
+        async def send_json(self, event):
+            self.events.append(event)
+
+    browser = Socket()
+    runtime.sockets.setdefault("u-thread", set()).add(browser)
+    runtime.loop = asyncio.get_running_loop()
+    try:
+        worker = threading.Thread(target=lambda: runtime.publish("u-thread", {"type": "refresh"}))
+        worker.start()
+        worker.join()
+        for _ in range(50):
+            if browser.events:
+                break
+            await asyncio.sleep(0.01)
+        assert browser.events == [{"type": "refresh"}]
+    finally:
+        runtime.loop = None
+        runtime.sockets["u-thread"].discard(browser)

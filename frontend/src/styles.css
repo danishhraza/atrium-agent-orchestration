@@ -169,6 +169,13 @@ nav button.on { background: var(--violet); color: #fff; }
 .msg.report { background: #dffbf1; border: 2px solid var(--green); }
 .msg.streaming { border: 2px dashed var(--line); }
 .msg.streaming .md > :last-child::after { content: "▍"; color: var(--violet); animation: blink .8s steps(2) infinite; }
+.msg.old { opacity: .5; }
+.divider { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-size: 12px; font-weight: 800; color: var(--violet); }
+.divider::before, .divider::after { content: ""; flex: 1; border-top: 2px dashed var(--line); }
+.divider small { color: var(--dim); font-weight: 600; }
+.whohead { display: flex; align-items: center; gap: 8px; }
+.whohead b { flex: 1; }
+.newchat { padding: 3px 10px; font-size: 12px; box-shadow: 0 2px 0 var(--ink); }
 .msg.typing { color: var(--dim); font-style: italic; background: none; }
 /* Agent-written Markdown */
 .md { white-space: normal; overflow-wrap: anywhere; }
