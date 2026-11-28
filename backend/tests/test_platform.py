@@ -984,3 +984,49 @@ async def test_the_sign_in_flow_completes_when_the_provider_redirects_back():
         s.commit()
     with pytest.raises(mcp.McpError, match="needs you to sign in"):                    # lapsed: skipped in runs
         await mcp.fetch_tools(done, fresh=True)
+
+
+# ------------------------------ split mode: web process + worker over Redis ------------------------------
+
+async def test_web_queues_missions_a_worker_runs_them_and_events_reach_the_browser():
+    import fakeredis
+    from app import bus
+
+    class Socket:  # a browser connected to the web process
+        def __init__(self):
+            self.events = []
+
+        async def send_json(self, event):
+            self.events.append(event)
+
+    t = await team("u-split")
+    await bus.connect(client=fakeredis.FakeAsyncRedis(decode_responses=True))
+    listener = asyncio.get_running_loop().create_task(bus.listen(runtime.deliver))
+    browser = Socket()
+    runtime.sockets.setdefault("u-split", set()).add(browser)
+    try:
+        await asyncio.sleep(0.05)              # let the listener subscribe
+        runtime.role = "web"
+        reply = await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
+        await runtime.idle()
+        assert "Delegated to Eli" in reply.content
+        assert all(x.status != "done" for x in tasks_of("u-split"))   # queued, not run, by the web process
+
+        runtime.role = "worker"                # a worker takes the job off the queue and runs it
+        job = await bus.next_job(timeout=1)
+        assert job["op"] == "start"
+        await runtime.run_job(job)
+        await runtime.idle()
+        assert await bus.next_job(timeout=0.1) is None
+        assert all(x.status == "done" for x in tasks_of("u-split"))
+
+        await asyncio.sleep(0.1)               # events travel through Redis pub/sub
+        kinds = [e["message"]["kind"] for e in browser.events if e["type"] == "message"]
+        assert "report" in kinds and "result" in kinds
+        states = await bus.get_states([t["Eli"].id])
+        assert states[t["Eli"].id]["state"] == "idle"
+    finally:
+        runtime.role = "single"
+        runtime.sockets["u-split"].discard(browser)
+        listener.cancel()
+        await bus.close()

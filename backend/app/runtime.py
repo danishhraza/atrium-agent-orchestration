@@ -22,7 +22,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from sqlmodel import or_, select
 
-from . import engine, llm, mcp, rag, router, telemetry
+from . import bus, engine, llm, mcp, rag, router, telemetry
 from .config import settings
 from .db import Agent, Approval, Message, RunLog, Task, new_id, now, session
 from .judge import judge
@@ -78,14 +78,44 @@ class Runtime:
         self.active: dict[str, int] = {}             # agent_id -> runs in flight
         self.locks: dict[str, asyncio.Lock] = {}     # one task at a time per agent
         self.mission_locks: dict[str, asyncio.Lock] = {}  # one graph run at a time per mission thread
+        self.role = "single"  # single: API and missions here | web: queue missions for workers | worker
         self.sockets: dict[str, set] = {}            # user_id -> websockets
         self.bg: set[asyncio.Task] = set()
 
     # ------------------------------ events ------------------------------
 
     def publish(self, user_id: str, event: dict) -> None:
+        """Send a live event to the user's browsers: directly, or through Redis when processes are split."""
+        if bus.enabled():
+            self._bg(bus.publish(user_id, event))
+        else:
+            self.deliver(user_id, event)
+
+    def deliver(self, user_id: str, event: dict) -> None:
+        """Hand an event to the WebSockets connected to this process."""
         for ws in list(self.sockets.get(user_id, ())):
             self._bg(self._send(user_id, ws, event))
+
+    # ------------------------------ mission jobs ------------------------------
+
+    def submit(self, job: dict) -> None:
+        """Start mission work. In one process it runs here; with Redis the web process queues it for a
+        worker. Jobs: {"op": "start", "mission_id", "state"}, {"op": "resume", "mission_id"},
+        {"op": "answer", "mission_id", "resume": {interrupt_id: answer}}."""
+        if self.role == "web":
+            self._bg(bus.enqueue(job))
+        else:
+            self.run_job(job)
+
+    def run_job(self, job: dict) -> asyncio.Task:
+        mid = job["mission_id"]
+        if job["op"] == "start":
+            coro = self.drive(mid, job["state"])
+        elif job["op"] == "resume":
+            coro = self._resume(mid)
+        else:
+            coro = self.drive(mid, Command(resume=job["resume"]))
+        return self._bg(coro, fresh_context=True)
 
     async def _send(self, user_id, ws, event):
         try:
@@ -93,13 +123,14 @@ class Runtime:
         except Exception:
             self.sockets.get(user_id, set()).discard(ws)
 
-    def _bg(self, coro, fresh_context: bool = False) -> None:
+    def _bg(self, coro, fresh_context: bool = False) -> asyncio.Task:
         # fresh_context: background work must start its own Langfuse trace instead of
         # nesting under whichever trace happened to schedule it.
         ctx = contextvars.Context() if fresh_context else None
         t = asyncio.get_running_loop().create_task(coro, context=ctx)
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
+        return t
 
     async def idle_or_cancel(self, timeout: float = 5) -> None:
         """On shutdown: give background work a moment, then cancel it. Cancelled missions are not lost:
@@ -121,6 +152,8 @@ class Runtime:
 
     def set_state(self, agent: Agent, state: str, detail: str = "", peer: str | None = None) -> None:
         self.states[agent.id] = {"state": state, "detail": detail, "peer": peer}
+        if bus.enabled():
+            self._bg(bus.set_state(agent.id, self.states[agent.id]))
         self.publish(agent.user_id, {"type": "state", "agent_id": agent.id, **self.states[agent.id]})
 
     def stream(self, agent: Agent, text: str) -> None:
@@ -274,7 +307,7 @@ class Runtime:
             mission.status = "waiting"
             self.save_task(mission)
             status = {mission.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
-            self._bg(self.drive(mission.id, {"root": mission.id, "status": status}), fresh_context=True)
+            self.submit({"op": "start", "mission_id": mission.id, "state": {"root": mission.id, "status": status}})
         return reply
 
     # ------------------------------ missions ------------------------------
@@ -287,7 +320,8 @@ class Runtime:
         and retry() resumes from exactly there.
         """
         graph = engine.mission_graph()
-        async with self.mission_locks.setdefault(mission_id, asyncio.Lock()):
+        lock = bus.mission_lock(mission_id) if bus.enabled() else self.mission_locks.setdefault(mission_id, asyncio.Lock())
+        async with lock:
             try:
                 result = await graph.ainvoke(start, engine.mission_config(mission_id), context=engine.MissionContext(rt=self))
             except Exception as e:
@@ -330,8 +364,8 @@ class Runtime:
             if task and task.status == "needs_approval":
                 task.status = "in_progress"
                 self.save_task(task)
-        resume = Command(resume={approval.id: {"approve": approve, "note": note}})
-        self._bg(self.drive(approval.mission_id, resume), fresh_context=True)
+        self.submit({"op": "answer", "mission_id": approval.mission_id,
+                     "resume": {approval.id: {"approve": approve, "note": note}}})
 
     def _paused(self, mission_id: str, error: BaseException) -> None:
         with session() as s:
@@ -478,7 +512,7 @@ class Runtime:
             if t.status in ("failed", "paused"):
                 t.status = "waiting" if t.id == root_id else "pending"
                 self.save_task(t)
-        self._bg(self._resume(root_id), fresh_context=True)
+        self.submit({"op": "resume", "mission_id": root_id})
         return len([t for t in failed if t.id != root_id]) or len(failed)
 
     async def _resume(self, mission_id: str) -> None:
@@ -505,7 +539,7 @@ class Runtime:
                                                Task.status.in_(["pending", "in_progress", "waiting"]))).all()
         # A mission waiting on an approval resumes too: it stops again at the same question (recorded once).
         for mission_id in ids:
-            self._bg(self._resume(mission_id), fresh_context=True)
+            self.run_job({"op": "resume", "mission_id": mission_id})
         return len(ids)
 
     async def _judge(self, task: Task, run: Run) -> None:

@@ -116,5 +116,4 @@ frontend/src/Markdown.tsx  safe Markdown rendering of agent replies
   Clerk sign-in, Postgres and Langfuse are implemented against their documented interfaces but have
   not been exercised end to end here, because no accounts or keys were available. Expect a round of
   fixes on first contact.
-- **Single instance.** Missions in flight are lost if the server restarts, and two instances would not
-  share live events. A durable queue and a pub/sub layer are the next step for scale.
+- **Agent locks are per process.** With several workers, one agent can work two tasks at once.

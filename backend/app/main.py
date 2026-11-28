@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import engine, llm, mcp, mcp_oauth, rag, router, security, storage, telemetry
+from . import bus, engine, llm, mcp, mcp_oauth, rag, router, security, storage, telemetry
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
@@ -37,12 +37,21 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set ATRIUM_CLERK_PUBLISHABLE_KEY, or ATRIUM_DEV_AUTH=1 for local development.")
     security.encrypt("startup-check")  # fail now, not on first key save, if ATRIUM_SECRET_KEY is missing
     init_db()
+    listener = None
+    if settings.redis_url:  # split mode: workers run missions; this process serves the API and live events
+        await bus.connect(settings.redis_url)
+        runtime.role = "web"
+        listener = asyncio.get_running_loop().create_task(bus.listen(runtime.deliver))
     async with engine.open_checkpointer():
-        resumed = runtime.resume_unfinished()  # missions interrupted by a restart carry on
-        if resumed:
-            print(f"Resuming {resumed} unfinished mission(s)")
+        if runtime.role == "single":
+            resumed = runtime.resume_unfinished()  # missions interrupted by a restart carry on
+            if resumed:
+                print(f"Resuming {resumed} unfinished mission(s)")
         yield
         await runtime.idle_or_cancel()
+    if listener:
+        listener.cancel()
+        await bus.close()
     telemetry.flush()
 
 
@@ -206,7 +215,7 @@ def delete_room(room_id: str, user: str = Depends(current_user)):
 
 
 @app.get("/api/state")
-def state(room_id: str | None = None, user: str = Depends(current_user)):
+async def state(room_id: str | None = None, user: str = Depends(current_user)):
     room = room_of(room_id, user)
     with session() as s:
         agents = s.exec(select(Agent).where(Agent.room_id == room.id).order_by(Agent.created_at)).all()
@@ -221,9 +230,10 @@ def state(room_id: str | None = None, user: str = Depends(current_user)):
         msgs = s.exec(select(Message).where(Message.room_id == room.id).order_by(Message.created_at.desc()).limit(200)).all()
         me = s.get(User, user)
     idle = {"state": "idle", "detail": "", "peer": None}
+    live = await bus.get_states([a.id for a in agents]) if bus.enabled() else runtime.states  # workers' states via Redis
     return {
         "room": room.model_dump(mode="json"),
-        "agents": [{**a.model_dump(mode="json"), **runtime.states.get(a.id, idle),
+        "agents": [{**a.model_dump(mode="json"), **live.get(a.id, idle),
                     "box_ids": [l.box_id for l in links if l.agent_id == a.id],
                     "mcp_ids": [g.server_id for g in grants if g.agent_id == a.id]} for a in agents],
         "mcp_servers": [_server_view(x) for x in servers],

@@ -276,6 +276,27 @@ goes back to the agent as the tool's result. Two details matter:
 - Only checkpointed work can pause. In a direct chat with an agent, an approval-only tool is declined
   with an explanation, and the agent tells you to ask for it as a task.
 
+## Processes: one, or web + workers
+
+**One process (default).** The web process serves the API and runs missions in the background.
+Simple, and enough for one server.
+
+**Web + workers (`ATRIUM_REDIS_URL`).** Code: [backend/app/bus.py](../backend/app/bus.py),
+[backend/app/worker.py](../backend/app/worker.py).
+- The web process only queues mission work (start, resume, an approval answer) on a Redis list.
+- Worker processes (`python -m app.worker`) take jobs and run the mission graphs. Missions are
+  checkpointed in the database, so any worker can pick up any mission, and each worker resumes
+  unfinished missions when it starts.
+- Every live event is published on a Redis channel, and each web process forwards it to the browsers
+  connected to it. Agent states live in a Redis hash, so the API shows what workers are doing.
+- A Redis lock per mission stops two workers from running the same mission at once.
+- Chat turns still run in the web process: they are a request and a reply.
+
+What this buys: deploys and crashes don't stop work in progress, missions don't compete with API
+requests for the web process, and both sides scale independently. Two limits remain: an agent's
+"one task at a time" lock is per process, so with several workers an agent can work two tasks at once;
+and an OAuth sign-in must come back to the web process that started it.
+
 ## Failure and resume
 
 - **Transient errors retry automatically.** Network failures, timeouts, rate limits and provider
@@ -304,8 +325,6 @@ simulated restart.
 | Today | When it matters | Then |
 |---|---|---|
 | SQLite by default; Postgres via `ATRIUM_DATABASE_URL` | any deployment | set the URL (no Docker needed with a hosted Postgres) |
-| Missions run in the web process (checkpointed, resumed on restart) | several web servers, or long missions | a worker process taking missions from a queue; the mission graph is already the unit of work |
-| Live events through an in-memory WebSocket hub | more than one server | Redis pub/sub |
 | Router trains on demand (button) | steady traffic | retrain on a schedule; pool anonymised data across users for cold start |
 
 ## Ideas that would make it more impressive
