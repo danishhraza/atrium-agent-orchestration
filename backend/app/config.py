@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     max_steps: int = 8          # LLM turns per agent run
     max_handoffs: int = 4       # per task, stops ping-pong
     max_consult_depth: int = 2  # agent -> agent -> agent
+    max_rounds: int = 2         # extra delegation rounds an owner may start after seeing results
     pass_score: float = 0.7     # judge score at or above this counts as a success
 
     @property

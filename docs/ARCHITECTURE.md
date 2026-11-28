@@ -193,6 +193,13 @@ event loop uvicorn uses there.
 **The task table** is still where the UI reads tasks from: nodes write each task's status and result
 as they go. The graph's state is what drives execution; the rows are its readable mirror.
 
+**Replanning.** When an owner (the orchestrator or a lead) writes its summary, it may start another
+round of work instead, if the results show the request needs it: a finding that needs another agent's
+skill, a gap, a draft that needs another pass. Its summary step then has `delegate_task` (with
+`wait_for`), the new tasks join the same mission, and it summarises again once they finish. Rounds are
+capped (`ATRIUM_MAX_ROUNDS`, default 2), so an owner cannot keep the mission going forever, and every
+round is ordinary checkpointed tasks, visible in the Tasks tab and on the floor.
+
 ## Request lifecycle
 
 1. `POST /api/chat` → `Runtime.chat(orchestrator, text)` runs the orchestrator through the agent graph.

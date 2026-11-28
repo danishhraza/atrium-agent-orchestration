@@ -815,3 +815,53 @@ async def test_approval_tools_are_declined_in_a_direct_chat(monkeypatch):
     monkeypatch.setattr(fake_llm, "respond", _script(1))
     run = await runtime.run(t["Quinn"], "Email the prospects", mode="chat")
     assert sent == [] and "needs the user's approval" in run.text
+
+
+# ------------------------------ replanning ------------------------------
+
+async def test_the_owner_can_start_another_round_after_seeing_results(monkeypatch):
+    t = await team("u-replan")
+    default = fake_llm.respond
+    synth_tools = []
+
+    def respond(messages, tool_names):
+        system = messages[0]["content"]
+        if system.startswith("You are Jarvis,") and "delegate_task" in tool_names and messages[-1]["role"] == "user":
+            ids = dict(re.findall(r"^- (\w+) \(id: (\w+)\)", system, re.M))
+            return fake_llm.call("delegate_task", agent=ids["Eli"], title="Find leads", brief="East region leads")
+        if system.startswith("You are Jarvis."):  # the summary step
+            synth_tools.append(set(tool_names))
+            last = messages[-1]
+            if "delegate_task" in tool_names and last["role"] == "user" and "Pricing check" not in last["content"]:
+                ids = {a.name: a.id for a in t.values()}
+                return fake_llm.call("delegate_task", agent=ids["Quinn"], title="Pricing check", brief="Price for 40 seats")
+            return fake_llm.say("FINAL: leads and pricing")
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", respond)
+    await runtime.chat(t["Jarvis"], "Find leads and price them")
+    await runtime.idle()
+    by_title = {x.title: x for x in tasks_of("u-replan")}
+    mission = next(x for x in by_title.values() if x.parent_id is None)
+    assert set(by_title) == {mission.title, "Find leads", "Pricing check"}
+    assert by_title["Pricing check"].parent_id == mission.id and by_title["Pricing check"].status == "done"
+    assert (mission.status, mission.result, mission.rounds) == ("done", "FINAL: leads and pricing", 1)
+    # round 1: delegate, then a closing line after the tool result; round 2: the final answer
+    assert len(synth_tools) == 3 and all("delegate_task" in s for s in synth_tools)
+
+
+async def test_no_more_rounds_once_the_cap_is_reached(monkeypatch):
+    monkeypatch.setattr(settings, "max_rounds", 0)
+    t = await team("u-nocap")
+    seen = []
+    default = fake_llm.respond
+
+    def respond(messages, tool_names):
+        if messages[0]["content"].startswith("You are Jarvis."):
+            seen.append(set(tool_names))
+        return default(messages, tool_names)
+
+    monkeypatch.setattr(fake_llm, "respond", respond)
+    await runtime.chat(t["Jarvis"], "Draft outreach for the East region call list prospects")
+    await runtime.idle()
+    assert seen == [set()]  # the summary step had no tools at all

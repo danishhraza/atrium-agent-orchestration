@@ -53,6 +53,11 @@ AGENT_GUIDE = """How to work:
 - Replies are shown as Markdown. Use short headings and lists; a table to compare options; and for products
   or sources give the name as a link to its real page (and an image only if you have its real URL). Never invent links."""
 
+REPLAN_GUIDE = """If the results show that the request needs more work before it can be answered well (a finding
+that needs another agent's skill, a gap, a draft that needs another pass), you may call delegate_task now
+(wait_for works as usual); you will be called again with all results. You can do this {rounds} more
+time(s). Only do it when it clearly improves the answer; otherwise write the final answer now."""
+
 SYNTH_GUIDE = """Your team has finished the work you delegated. Using only the results below, write the final
 answer to the original request. Be direct, attribute work to the agent who did it where useful, and flag
 anything that failed or is missing. Deliverables the user asked for (a story, a draft, a table, a list of
@@ -138,9 +143,12 @@ class Runtime:
 
     # ------------------------------ the run loop ------------------------------
 
-    def _system_prompt(self, agent: Agent, mode: str, team: list[Agent], boxes: list) -> str:
+    def _system_prompt(self, agent: Agent, mode: str, team: list[Agent], boxes: list, task_rounds_left: int = 0) -> str:
         if mode == "synthesize":
-            return f"You are {agent.name}. {telemetry.prompt('atrium-synthesize', SYNTH_GUIDE)}"
+            prompt = f"You are {agent.name}. {telemetry.prompt('atrium-synthesize', SYNTH_GUIDE)}"
+            if task_rounds_left:
+                prompt += "\n\n" + REPLAN_GUIDE.format(rounds=task_rounds_left)
+            return prompt
         parts = [f"You are {agent.name}, an AI agent on the user's team.", f"Role: {agent.role}"]
         if agent.instructions:
             parts.append(agent.instructions)
@@ -174,7 +182,8 @@ class Runtime:
             team = list(s.exec(select(Agent).where(Agent.room_id == agent.room_id)).all())
         boxes = rag.allowed_boxes(agent.id)
         has_reports = any(a.parent_id == agent.id for a in team)
-        tools = {t.name: t for t in tools_for(agent, mode, depth, bool(boxes), has_reports)}
+        replan = mode == "synthesize" and task is not None and task.rounds < settings.max_rounds
+        tools = {t.name: t for t in tools_for(agent, mode, depth, bool(boxes), has_reports, replan=replan)}
         server_notes = []
         if mode != "synthesize":  # tools from the MCP servers this agent was granted
             mcp_tools, server_notes = await mcp.tools_for_agent(agent.id)
@@ -189,7 +198,7 @@ class Runtime:
         ctx = Ctx(rt=self, creds=creds, agent=agent, text=text, mode=mode, task=task, mission_id=mission_id, depth=depth)
         context = engine.AgentContext(rt=self, ctx=ctx, chat=chat, model=model, tools=tools)
         start = {
-            "messages": [SystemMessage(self._system_prompt(agent, mode, team, boxes) + "".join(
+            "messages": [SystemMessage(self._system_prompt(agent, mode, team, boxes, (settings.max_rounds - task.rounds) if replan else 0) + "".join(
                              f"\n\nNote: {n} Its tools are unavailable for this run." for n in server_notes)),
                          *convert_to_messages(list(history)),
                          HumanMessage(text)],
@@ -436,6 +445,11 @@ class Runtime:
             parent.status, parent.result = "failed", llm.friendly_error(e)
             self.save_task(parent)
             raise
+        if run.ctx.spawned:  # the owner started another round of work instead of answering
+            parent.rounds += 1
+            parent.status = "waiting"
+            self.save_task(parent)
+            return {parent.id: "waiting", **{t: "pending" for t in run.ctx.spawned}}
         await self._finish(parent, agent, run.text, run)
         return {parent.id: "done"}
 

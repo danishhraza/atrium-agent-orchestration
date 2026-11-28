@@ -9,7 +9,7 @@ import os
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, Column, LargeBinary, false
+from sqlalchemy import JSON, Boolean, Column, Integer, LargeBinary, false
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
@@ -139,6 +139,7 @@ class Task(SQLModel, table=True):
     depends_on: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     result: str = ""
     handoffs: int = 0
+    rounds: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))  # extra delegation rounds its owner ran
     trace_id: str | None = None
     created_at: datetime = Field(default_factory=now)
     updated_at: datetime = Field(default_factory=now)

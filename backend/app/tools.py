@@ -287,10 +287,10 @@ async def retry_failed(ctx: Ctx) -> str:
     return f"Restarted {n} failed task(s) from mission '{newest.title}'. The report will follow when they finish."
 
 
-def tools_for(agent: Agent, mode: str, depth: int, has_boxes: bool, has_reports: bool) -> list[Tool]:
+def tools_for(agent: Agent, mode: str, depth: int, has_boxes: bool, has_reports: bool, replan: bool = False) -> list[Tool]:
     """The tool set is derived from who the agent is and what it is doing right now."""
-    if mode == "synthesize":
-        return []
+    if mode == "synthesize":  # summarising; may start one more round of work if it has rounds left
+        return [TOOLS["delegate_task"]] if replan else []
     names = [t for t in agent.tools if t in OPTIONAL]
     if has_boxes:
         names.append("search_knowledge")
