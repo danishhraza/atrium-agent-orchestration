@@ -118,4 +118,3 @@ frontend/src/Markdown.tsx  safe Markdown rendering of agent replies
   fixes on first contact.
 - **Single instance.** Missions in flight are lost if the server restarts, and two instances would not
   share live events. A durable queue and a pub/sub layer are the next step for scale.
-- **Retrieval is a brute-force scan** per search. Fine for thousands of chunks; move to pgvector beyond that.

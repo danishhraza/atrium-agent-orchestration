@@ -140,16 +140,18 @@ autogenerate does not know how to backfill existing rows (see `0002_rooms.py` fo
 every query filters on that user id, so one account can never read or change another's agents,
 boxes, tasks or messages (covered by a test).
 
-**There is no separate vector database.** Embeddings are created through OpenRouter with the user's
-key and stored as bytes in the `chunk` table, in the same database as everything else. A search
-loads the chunks of the boxes the agent is allowed to see and ranks them by cosine similarity in
-NumPy. So with a Postgres URL set, vectors live in that Postgres automatically; nothing else needs
-configuring. This is simple and exact, and fast enough for thousands of chunks per user. Past
-roughly 50k chunks, switch `rag.search` to pgvector (Supabase and Neon both support it).
+**There is no separate vector database: vectors live in the same Postgres.** Every chunk keeps its
+embedding as bytes (portable, works on SQLite). On Postgres with the pgvector extension (Supabase and
+Neon have it), migration 0005 also stores it in an indexed `vector(1536)` column (`embedding_vec`, HNSW
+index, cosine distance), and search asks Postgres for the nearest chunks instead of reading every chunk
+into Python. The box filter is part of the same query, so access control is unchanged. Chunks without
+an indexed vector (an embedding of another size) are still searched the portable way, alongside. If
+pgvector cannot be enabled, the migration skips it and everything keeps working the portable way.
 
-**Uploaded originals** are also kept on the server's disk under `backend/data/uploads/<user>/<box>/`.
-Search does not need them (the text is in `chunk`), but they would be lost on a host with an
-ephemeral disk; move them to object storage if you need to keep or re-index them.
+**Uploaded originals** are kept by `app/storage.py`: on local disk by default, or in a private Supabase
+Storage bucket (`ATRIUM_STORAGE=supabase` plus the project URL and service key). Search never reads
+them; they exist so a box can be re-indexed later. Use Supabase Storage on hosts whose disk is wiped
+on each deploy. Deleting a box deletes its originals.
 
 **Configuration is read once at startup.** After editing `backend/.env`, stop and start the server;
 `--reload` only watches code. Changing the database URL starts with empty tables, and switching from
@@ -268,7 +270,6 @@ simulated restart.
 | Today | When it matters | Then |
 |---|---|---|
 | SQLite by default; Postgres via `ATRIUM_DATABASE_URL` | any deployment | set the URL (no Docker needed with a hosted Postgres) |
-| Brute-force cosine in numpy | > ~50k chunks | pgvector; only `rag.search` changes |
 | Missions run in the web process (checkpointed, resumed on restart) | several web servers, or long missions | a worker process taking missions from a queue; the mission graph is already the unit of work |
 | Live events through an in-memory WebSocket hub | more than one server | Redis pub/sub |
 | Router trains on demand (button) | steady traffic | retrain on a schedule; pool anonymised data across users for cold start |

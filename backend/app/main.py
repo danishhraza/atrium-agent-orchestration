@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from . import engine, llm, mcp, rag, router, security, telemetry
+from . import engine, llm, mcp, rag, router, security, storage, telemetry
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
@@ -260,8 +260,11 @@ def create_box(data: BoxIn, user: str = Depends(current_user)):
 
 
 @app.delete("/api/boxes/{box_id}")
-def delete_box(box_id: str, user: str = Depends(current_user)):
+async def delete_box(box_id: str, user: str = Depends(current_user)):
     owned(Box, box_id, user)
+    with session() as s:
+        files = list(s.exec(select(Document.filename).where(Document.box_id == box_id)).all())
+    await storage.delete_box(user, box_id, files)
     with session() as s:
         for model in (Chunk, Document, AgentBox):
             s.exec(delete(model).where(model.box_id == box_id))

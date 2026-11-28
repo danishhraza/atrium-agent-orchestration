@@ -673,3 +673,27 @@ async def test_only_granted_agents_get_mcp_tools_and_can_call_them(monkeypatch):
 
     await runtime.run(t["Wren"], "What does Growth cost?", mode="chat")
     assert not any("__" in n for n in seen["Wren"][0])                   # Wren was not granted the server
+
+
+# ------------------------------ storage ------------------------------
+
+async def test_supabase_storage_uploads_and_deletes_with_the_service_key(monkeypatch):
+    from app import storage
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.headers.get("authorization"), request.headers.get("x-upsert")))
+        return httpx.Response(200, json={})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(storage.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(settings, "storage", "supabase")
+    monkeypatch.setattr(settings, "supabase_url", "https://project.supabase.co")
+    monkeypatch.setattr(settings, "supabase_service_key", "service-key")
+    monkeypatch.setattr(settings, "storage_bucket", "uploads")
+
+    await storage.save("u1", "b1", "../../etc/notes.txt", b"hello")  # path tricks are stripped to the file name
+    await storage.delete_box("u1", "b1", ["notes.txt"])
+    assert seen[0] == ("POST", "/storage/v1/object/uploads/u1/b1/notes.txt", "Bearer service-key", "true")
+    assert seen[1][:2] == ("DELETE", "/storage/v1/object/uploads")

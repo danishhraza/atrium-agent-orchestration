@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     # OpenRouter embedding model, or "local" for an offline lexical embedder (no key, lower quality).
     embedding_model: str = "openai/text-embedding-3-small"
 
+    # Where uploaded originals are kept: "local" (backend/data/uploads) or "supabase" (Supabase Storage).
+    storage: str = "local"
+    supabase_url: str = ""          # https://<project>.supabase.co
+    supabase_service_key: str = ""  # service role key: server-side only, never sent to the browser
+    storage_bucket: str = "atrium-uploads"
+
     orchestrator_name: str = "Jarvis"
     max_steps: int = 8          # LLM turns per agent run
     max_handoffs: int = 4       # per task, stops ping-pong
