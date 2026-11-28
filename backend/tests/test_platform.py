@@ -1047,3 +1047,15 @@ def test_chat_is_rate_limited_per_user(monkeypatch):
     codes = [c.post("/api/chat", json={"content": "hi"}, headers={"X-User": "u-limit"}).status_code for _ in range(3)]
     assert codes == [200, 200, 429]
     assert c.post("/api/chat", json={"content": "hi"}, headers={"X-User": "u-other"}).status_code == 200  # per user
+
+
+def test_ui_page_is_never_stale_and_hashed_assets_cache_forever():
+    import os
+    from app.main import _dist
+    if not os.path.isdir(_dist):
+        pytest.skip("the UI is not built")
+    c = TestClient(app)
+    page = c.get("/")
+    assert page.headers["cache-control"] == "no-cache"
+    asset = re.search(r'/(assets/[^"]+\.js)', page.text).group(1)
+    assert c.get(f"/{asset}").headers["cache-control"] == "public, max-age=31536000, immutable"

@@ -569,6 +569,19 @@ async def ws(socket: WebSocket, token: str | None = None, user: str | None = Non
         runtime.sockets[user].discard(socket)
 
 
+class UiFiles(StaticFiles):
+    """The built UI. index.html is re-checked on every load, so a deploy reaches users at once; the files
+    under /assets have content hashes in their names, so browsers may keep them forever."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if path.replace("\\", "/").startswith("assets/"):  # Starlette uses the OS separator (backslash on Windows)
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 _dist = os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist")
 if os.path.isdir(_dist):  # production: serve the built UI from the same origin
-    app.mount("/", StaticFiles(directory=_dist, html=True), name="ui")
+    app.mount("/", UiFiles(directory=_dist, html=True), name="ui")

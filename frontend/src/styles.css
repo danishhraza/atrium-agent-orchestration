@@ -151,6 +151,7 @@ input[type="range"] { padding: 0; border: none; accent-color: var(--violet); }
 .registry .row:first-child { margin-bottom: 4px; }
 .hud.approvals { left: 50%; top: 84px; transform: translateX(calc(-50% - 214px)); width: min(520px, calc(100% - 480px));
   max-height: 60%; overflow-y: auto; padding: 10px 12px; background: #fff4d6; display: flex; flex-direction: column; gap: 10px; }
+.hud.banner:not(.bad) ~ .hud.approvals { top: 140px; }  /* below the add-your-key banner when both show */
 .approval pre { margin: 6px 0; padding: 6px 8px; background: #fff; border-radius: 8px; font: 500 12px/1.4 ui-monospace, Consolas, monospace;
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
 .approval .row { margin: 0; } .approval input { padding: 5px 9px; }
