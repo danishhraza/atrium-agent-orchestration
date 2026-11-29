@@ -24,7 +24,7 @@ from sqlmodel import or_, select
 
 from . import bus, engine, llm, mcp, rag, router, telemetry
 from .config import settings
-from .db import Agent, Approval, Message, RunLog, Task, new_id, now, session
+from .db import Agent, Approval, Message, RunLog, Task, new_id, now, quick, session
 from .judge import judge
 from .tools import Ctx, tools_for
 
@@ -177,7 +177,7 @@ class Runtime:
         user_id = room.user_id
         msg = Message(user_id=user_id, room_id=room.room_id, sender=sender, recipient=recipient, kind=kind, content=content,
                       task_id=task_id, trace_id=trace_id)
-        with session() as s:
+        with quick() as s:  # one INSERT: no transaction round trips
             s.add(msg)
             s.commit()
         self.publish(user_id, {"type": "message", "message": msg.model_dump(mode="json")})
@@ -185,7 +185,7 @@ class Runtime:
 
     def save_task(self, task: Task) -> None:
         task.updated_at = now()
-        with session() as s:
+        with quick() as s:
             s.merge(task)
             s.commit()
         self.publish(task.user_id, {"type": "task", "task": task.model_dump(mode="json")})
@@ -278,7 +278,7 @@ class Runtime:
                              trace_id=trace_id, mode=mode, tier=tier, routed_by=routed_by, model=model,
                              text=text[:2000], input_tokens=ctx.usage["input"], output_tokens=ctx.usage["output"],
                              cost=ctx.usage["cost"], latency=time.monotonic() - started)
-                with session() as s:
+                with quick() as s:
                     s.add(log)
                     s.commit()
                 log_id = log.id

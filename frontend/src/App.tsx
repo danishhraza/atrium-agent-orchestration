@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
-  api, connect, type Agent, type Approval, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
+  api, connect, type Agent, type Approval, type State, type Box, type Config, type Event, type McpServer, type Message, type Model, type RoomInfo,
   type RegistryServer, type RouterStats, type Settings, type ShelfItem, type StatRow, type Task,
 } from "./api";
 import Markdown from "./Markdown";
@@ -23,27 +23,24 @@ function rememberRoom(id: string) {
 }
 
 /** Switch, create, rename and delete rooms. Each room is its own team with its own Jarvis. */
-function RoomMenu({ rooms, current, onSwitch, run, onError }: {
-  rooms: RoomInfo[]; current: RoomInfo | null; onSwitch: (id: string) => void; run: Run; onError: (e: string) => void;
+function RoomMenu({ rooms, current, onSwitch, onCreate, onRename, onRemove }: {
+  rooms: RoomInfo[]; current: RoomInfo | null; onSwitch: (id: string) => void;
+  onCreate: (name: string) => void; onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
 }) {
   const [mode, setMode] = useState<"" | "new" | "rename">("");
   const [name, setName] = useState("");
   const close = () => { setMode(""); setName(""); };
-  const submit = async () => {
+  const submit = () => {
     const n = name.trim();
     if (!n) return;
-    try {
-      if (mode === "new") onSwitch((await api.createRoom(n)).id);
-      else if (current) await run(() => api.renameRoom(current.id, n));
-      close();
-    } catch (e) { onError((e as Error).message); }
+    if (mode === "new") onCreate(n);
+    else if (current) onRename(current.id, n);
+    close();
   };
   const remove = () => {
     if (!current) return;
     if (!confirm(`Delete "${current.name}"? Its agents, tasks and conversation are deleted. Knowledge boxes are kept.`)) return;
-    api.deleteRoom(current.id)
-      .then(() => onSwitch(rooms.find((r) => r.id !== current.id)!.id))
-      .catch((e) => onError(e.message));
+    onRemove(current.id);
   };
 
   if (mode) {
@@ -90,6 +87,15 @@ export default function App({ account }: { account: ReactNode }) {
   const [room, setRoom] = useState<RoomInfo | null>(null);
   const roomId = useRef<string | null>(savedRoom());
 
+  const roomCache = useRef(new Map<string, State>());  // each room's last state, shown at once when switching back
+
+  const show = useCallback((s: State) => {
+    setRoom(s.room);
+    setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setApprovals(s.approvals); setTasks(s.tasks); setMessages(s.messages);
+    setSettings(s.settings); setConfig(s.config);
+    setSelected((cur) => (cur && s.agents.some((a) => a.id === cur) ? cur : s.agents.find((a) => a.is_orchestrator)?.id ?? null));
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       let s;
@@ -100,18 +106,17 @@ export default function App({ account }: { account: ReactNode }) {
         roomId.current = null;
         s = await api.state(null);
       }
+      roomCache.current.set(s.room.id, s);
+      if (roomId.current && roomId.current !== s.room.id) return;  // the user switched rooms meanwhile
       roomId.current = s.room.id;
       rememberRoom(s.room.id);
-      setRoom(s.room);
       rooms.then(setRooms).catch(() => {});
-      setAgents(s.agents); setBoxes(s.boxes); setServers(s.mcp_servers); setApprovals(s.approvals); setTasks(s.tasks); setMessages(s.messages);
-      setSettings(s.settings); setConfig(s.config);
-      setSelected((cur) => (cur && s.agents.some((a) => a.id === cur) ? cur : s.agents.find((a) => a.is_orchestrator)?.id ?? null));
+      show(s);
       setError("");
     } catch (e) {
       setError((e as Error).message);
     }
-  }, []);
+  }, [show]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -147,11 +152,60 @@ export default function App({ account }: { account: ReactNode }) {
   const run: Run = async (fn) => {
     try { await fn(); await refresh(); } catch (e) { setError((e as Error).message); }
   };
+  /** Optimistic update: change the screen now, send the request in the background, then sync with the
+   *  server. If the request fails, the sync puts the screen back and the error is shown. */
+  const act = (change: () => void, request: () => Promise<unknown>) => {
+    change();
+    request().then(() => refresh(), (e) => { setError((e as Error).message); refresh(); });
+  };
+  const tmp = () => `tmp-${Math.random().toString(36).slice(2, 10)}`;
   const switchRoom = (id: string) => {
     roomId.current = id;
     rememberRoom(id);
     setSelected(null); setTab("chat"); setBubbles({}); setPackets([]);
+    const cached = roomCache.current.get(id);
+    if (cached) show(cached);  // instant; the refresh below brings it up to date
     refresh();
+  };
+
+  const rooms_ = {
+    create: async (n: string) => {
+      // Open the new room at once (empty, with its orchestrator), then swap in the real one.
+      const temp = { id: tmp(), name: n, created_at: new Date().toISOString() };
+      const orchestrator = agents.find((a) => a.is_orchestrator);
+      roomId.current = temp.id;
+      setRooms((list) => [...list, temp]);
+      setRoom(temp);
+      setAgents(orchestrator ? [{ ...orchestrator, id: tmp(), state: "idle", detail: "", peer: null, box_ids: [], mcp_ids: [] }] : []);
+      setTasks([]); setMessages([]); setApprovals([]); setSelected(null); setTab("chat"); setBubbles({}); setPackets([]);
+      try { switchRoom((await api.createRoom(n)).id); }
+      catch (e) { setError((e as Error).message); roomId.current = null; refresh(); }
+    },
+    rename: (id: string, n: string) => act(() => {
+      setRooms((list) => list.map((r) => (r.id === id ? { ...r, name: n } : r)));
+      setRoom((r) => (r && r.id === id ? { ...r, name: n } : r));
+    }, () => api.renameRoom(id, n)),
+    remove: (id: string) => {
+      const next = rooms.find((r) => r.id !== id);
+      if (!next) return;
+      roomCache.current.delete(id);
+      setRooms((list) => list.filter((r) => r.id !== id));
+      switchRoom(next.id);
+      api.deleteRoom(id).then(() => refresh(), (e) => { setError((e as Error).message); refresh(); });
+    },
+  };
+  const boxes_ = {
+    create: (n: string) => act(() => setBoxes((list) => [...list, { id: tmp(), name: n, description: "", documents: [] }]),
+                               () => api.createBox(n, "")),
+    remove: (id: string) => act(() => setBoxes((list) => list.filter((b) => b.id !== id)), () => api.deleteBox(id)),
+  };
+  const agents_ = {
+    save: (agent: Agent | null, f: Partial<Agent>) => act(() => {
+      if (agent) setAgents((list) => list.map((a) => (a.id === agent.id ? { ...a, ...f } as Agent : a)));
+      else setAgents((list) => [...list, { ...f, id: tmp(), is_orchestrator: false, state: "idle", detail: "", peer: null,
+                                           box_ids: f.box_ids ?? [], mcp_ids: f.mcp_ids ?? [], tools: f.tools ?? [] } as Agent]);
+    }, () => api.saveAgent(agent?.id ?? null, agent ? f : { ...f, room_id: room?.id })),
+    remove: (id: string) => act(() => setAgents((list) => list.filter((a) => a.id !== id)), () => api.deleteAgent(id)),
   };
   const name = (id: string) => (id === "user" ? "You" : agents.find((a) => a.id === id)?.name ?? "former agent");
   const current = agents.find((a) => a.id === selected);
@@ -166,7 +220,8 @@ export default function App({ account }: { account: ReactNode }) {
 
       <header className="hud top">
         <div className="logo">Atrium</div>
-        <RoomMenu rooms={rooms} current={room} onSwitch={switchRoom} run={run} onError={setError} />
+        <RoomMenu rooms={rooms} current={room} onSwitch={switchRoom}
+                  onCreate={rooms_.create} onRename={rooms_.rename} onRemove={rooms_.remove} />
         {config?.langfuse && <span className="pill ok">Langfuse on</span>}
         <span className="grow" />
         {agents.length === 1 && !needsKey && <button onClick={() => room && run(() => api.demo(room.id))}>Load demo team</button>}
@@ -194,12 +249,13 @@ export default function App({ account }: { account: ReactNode }) {
                                             onError={setError} langfuse={!!config?.langfuse} />}
         {tab === "tasks" && <Tasks tasks={tasks} name={name} run={run} />}
         {tab === "comms" && <Comms messages={messages} name={name} />}
-        {tab === "knowledge" && <Knowledge boxes={boxes} agents={agents} run={run} />}
+        {tab === "knowledge" && <Knowledge boxes={boxes} agents={agents} run={run} onCreate={boxes_.create} onRemove={boxes_.remove} />}
       </aside>
 
       {editing && config && settings && (
-        <AgentEditor agent={editing === "new" ? null : editing} roomId={room?.id ?? ""} agents={agents} boxes={boxes} servers={servers} config={config}
-                     tiers={settings.tiers} onClose={() => setEditing(null)} run={run} />
+        <AgentEditor agent={editing === "new" ? null : editing} agents={agents} boxes={boxes} servers={servers} config={config}
+                     tiers={settings.tiers} onClose={() => setEditing(null)}
+                     onSave={agents_.save} onRemove={agents_.remove} />
       )}
       {showSettings && settings && <SettingsModal settings={settings} servers={servers} onClose={() => setShowSettings(false)} run={run} />}
     </div>
@@ -346,7 +402,9 @@ function Comms({ messages, name }: { messages: Message[]; name: (id: string) => 
   );
 }
 
-function Knowledge({ boxes, agents, run }: { boxes: Box[]; agents: Agent[]; run: Run }) {
+function Knowledge({ boxes, agents, run, onCreate, onRemove }: {
+  boxes: Box[]; agents: Agent[]; run: Run; onCreate: (name: string) => void; onRemove: (id: string) => void;
+}) {
   const [name, setName] = useState("");
   return (
     <section className="scroll">
@@ -364,7 +422,7 @@ function Knowledge({ boxes, agents, run }: { boxes: Box[]; agents: Agent[]; run:
                 e.target.value = "";
               }} />
             </label>
-            <button onClick={() => confirm(`Delete "${b.name}" and its documents?`) && run(() => api.deleteBox(b.id))}>Delete</button>
+            <button onClick={() => confirm(`Delete "${b.name}" and its documents?`) && onRemove(b.id)}>Delete</button>
           </div>
           {b.documents.map((d) => <div key={d.id} className="doc">{d.filename} <span>{d.n_chunks} chunks</span></div>)}
           {b.documents.length === 0 && <div className="doc"><span>empty</span></div>}
@@ -376,14 +434,15 @@ function Knowledge({ boxes, agents, run }: { boxes: Box[]; agents: Agent[]; run:
       ))}
       <div className="compose inline">
         <input value={name} placeholder="New box name" onChange={(e) => setName(e.target.value)} />
-        <button disabled={!name.trim()} onClick={() => { run(() => api.createBox(name.trim(), "")); setName(""); }}>Create</button>
+        <button disabled={!name.trim()} onClick={() => { onCreate(name.trim()); setName(""); }}>Create</button>
       </div>
     </section>
   );
 }
 
-function AgentEditor({ agent, roomId, agents, boxes, servers, config, tiers, onClose, run }: {
-  agent: Agent | null; roomId: string; agents: Agent[]; boxes: Box[]; servers: McpServer[]; config: Config; tiers: Record<string, string>; onClose: () => void; run: Run;
+function AgentEditor({ agent, agents, boxes, servers, config, tiers, onClose, onSave, onRemove }: {
+  agent: Agent | null; agents: Agent[]; boxes: Box[]; servers: McpServer[]; config: Config; tiers: Record<string, string>; onClose: () => void;
+  onSave: (agent: Agent | null, f: Partial<Agent>) => void; onRemove: (id: string) => void;
 }) {
   const [f, setF] = useState({
     name: agent?.name ?? "", role: agent?.role ?? "", instructions: agent?.instructions ?? "", tier: agent?.tier ?? "auto",
@@ -392,7 +451,7 @@ function AgentEditor({ agent, roomId, agents, boxes, servers, config, tiers, onC
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((cur) => ({ ...cur, [k]: v }));
   const toggle = (k: "tools" | "box_ids" | "mcp_ids", v: string) => set(k, f[k].includes(v) ? f[k].filter((x) => x !== v) : [...f[k], v]);
   const orch = agent?.is_orchestrator;
-  const save = () => { run(() => api.saveAgent(agent?.id ?? null, agent ? f : { ...f, room_id: roomId })); onClose(); };
+  const save = () => { onSave(agent, f as Partial<Agent>); onClose(); };
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -437,7 +496,7 @@ function AgentEditor({ agent, roomId, agents, boxes, servers, config, tiers, onC
           ))}
         </fieldset>
         <div className="actions">
-          {agent && !orch && <button className="danger" onClick={() => { if (confirm(`Delete ${agent.name}?`)) { run(() => api.deleteAgent(agent.id)); onClose(); } }}>Delete</button>}
+          {agent && !orch && <button className="danger" onClick={() => { if (confirm(`Delete ${agent.name}?`)) { onRemove(agent.id); onClose(); } }}>Delete</button>}
           <span className="grow" />
           <button onClick={onClose}>Cancel</button>
           <button className="primary" disabled={!f.name.trim()} onClick={save}>Save</button>

@@ -23,7 +23,7 @@ from sqlmodel import select
 
 from . import llm, storage, telemetry
 from .config import settings
-from .db import AgentBox, Box, Chunk, Document, engine, session
+from .db import AgentBox, Box, Chunk, Document, engine, session, writer
 
 VECTOR_DIM = 1536  # the indexed column's size (OpenAI text-embedding-3-small); see migration 0005
 LOCAL_DIM = VECTOR_DIM  # the offline embedder matches it, so its vectors are indexed too
@@ -99,17 +99,17 @@ async def ingest(key: str, user_id: str, box_id: str, filename: str, data: bytes
     safe = os.path.basename(filename)
     await storage.save(user_id, box_id, safe, data)  # the original, so the box can be re-indexed later
 
-    with session() as s:
-        doc = Document(user_id=user_id, box_id=box_id, filename=safe, n_chunks=len(chunks))
+    doc = Document(user_id=user_id, box_id=box_id, filename=safe, n_chunks=len(chunks))
+    rows = [Chunk(box_id=box_id, document_id=doc.id, text=t, embedding=v.tobytes()) for t, v in zip(chunks, vectors)]
+    indexed = pgvector() and vectors.shape[1] == VECTOR_DIM
+    with writer() as s:
         s.add(doc)
-        rows = [Chunk(box_id=box_id, document_id=doc.id, text=t, embedding=v.tobytes()) for t, v in zip(chunks, vectors)]
         s.add_all(rows)
         s.flush()
-        if pgvector() and vectors.shape[1] == VECTOR_DIM:
+        if indexed:
             s.execute(text("UPDATE chunk SET embedding_vec = CAST(:v AS vector) WHERE id = :id"),
                       [{"v": _literal(v), "id": r.id} for r, v in zip(rows, vectors)])
-        s.commit()
-        return doc
+    return doc
 
 
 def allowed_boxes(agent_id: str) -> list[Box]:

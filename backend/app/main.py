@@ -12,14 +12,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
-from sqlmodel import delete, select
+from sqlmodel import delete, select, update
 
 from . import bus, engine, llm, mcp, mcp_oauth, ops, rag, router, security, storage, telemetry
 from .ops import rate_limit
 from .config import TIERS, settings
 from .db import (Agent, AgentBox, AgentMcp, Approval, Box, Chunk, Document, McpServer, Message, Room, RunLog, Task, User,
                  create_room,
-                 ensure_user, forget_user, init_db, orchestrator, reader, session)
+                 ensure_user, forget_user, init_db, orchestrator, quick, reader, session, writer)
 from .runtime import runtime
 from .seed import seed_demo
 from .tools import OPTIONAL
@@ -155,11 +155,13 @@ def _settings_view(user: User) -> dict:
             "judge_enabled": user.judge_enabled, "router_mode": user.router_mode, "explore_rate": user.explore_rate}
 
 
-def _apply(agent: Agent, data: AgentIn, user_id: str) -> None:
+def _apply(agent: Agent, data: AgentIn, user_id: str, new: bool = False) -> None:
+    """Create or update an agent and its box / tool-server grants: checks first (reads), then every
+    change in one pipelined transaction."""
     fields = data.model_dump(exclude_unset=True, exclude={"box_ids", "mcp_ids", "room_id"})
     if fields.get("tier") and fields["tier"] not in ("auto", *TIERS):
         raise HTTPException(422, "tier must be auto, fast, balanced or smart")
-    with session() as s:
+    with reader() as s:
         if "parent_id" in fields and fields["parent_id"]:
             seen, cur = {agent.id}, s.get(Agent, fields["parent_id"])
             if not cur or cur.user_id != user_id or cur.room_id != agent.room_id or cur.is_orchestrator:
@@ -169,20 +171,21 @@ def _apply(agent: Agent, data: AgentIn, user_id: str) -> None:
                     raise HTTPException(422, "that would create a reporting cycle")
                 seen.add(cur.id)
                 cur = s.get(Agent, cur.parent_id) if cur.parent_id else None
-        for k, v in fields.items():
-            setattr(agent, k, v or None if k in ("model", "parent_id") else v)
-        s.merge(agent)
+        boxes = set(s.exec(select(Box.id).where(Box.user_id == user_id)).all()) if data.box_ids is not None else set()
+        servers = set(s.exec(select(McpServer.id).where(McpServer.user_id == user_id)).all()) if data.mcp_ids is not None else set()
+    for k, v in fields.items():
+        setattr(agent, k, v or None if k in ("model", "parent_id") else v)
+    with writer() as s:
+        if new:
+            s.add(agent)
+        elif fields:
+            s.exec(update(Agent).where(Agent.id == agent.id).values({k: getattr(agent, k) for k in fields}).execution_options(synchronize_session=False))
         if data.box_ids is not None:
-            mine = set(s.exec(select(Box.id).where(Box.user_id == user_id)).all())
-            s.exec(delete(AgentBox).where(AgentBox.agent_id == agent.id))
-            for bid in set(data.box_ids) & mine:
-                s.add(AgentBox(agent_id=agent.id, box_id=bid))
+            s.exec(delete(AgentBox).where(AgentBox.agent_id == agent.id).execution_options(synchronize_session=False))
+            s.add_all([AgentBox(agent_id=agent.id, box_id=b) for b in set(data.box_ids) & boxes])
         if data.mcp_ids is not None:
-            mine = set(s.exec(select(McpServer.id).where(McpServer.user_id == user_id)).all())
-            s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent.id))
-            for sid in set(data.mcp_ids) & mine:
-                s.add(AgentMcp(agent_id=agent.id, server_id=sid))
-        s.commit()
+            s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent.id).execution_options(synchronize_session=False))
+            s.add_all([AgentMcp(agent_id=agent.id, server_id=m) for m in set(data.mcp_ids) & servers])
 
 
 def room_of(room_id: str | None, user: str) -> Room:
@@ -210,9 +213,8 @@ def new_room(data: RoomIn, user: str = Depends(current_user)):
 def rename_room(room_id: str, data: RoomIn, user: str = Depends(current_user)):
     room = owned(Room, room_id, user)
     room.name = data.name.strip() or room.name
-    with session() as s:
-        s.merge(room)
-        s.commit()
+    with quick() as s:
+        s.exec(update(Room).where(Room.id == room_id).values(name=room.name))
     return room
 
 
@@ -220,16 +222,16 @@ def rename_room(room_id: str, data: RoomIn, user: str = Depends(current_user)):
 def delete_room(room_id: str, user: str = Depends(current_user)):
     """Deletes the room's agents, tasks and conversation. Knowledge boxes are account-wide and stay."""
     owned(Room, room_id, user)
-    with session() as s:
+    with reader() as s:
         if s.exec(select(func.count()).select_from(Room).where(Room.user_id == user)).one() <= 1:
             raise HTTPException(422, "you need at least one room")
-        agent_ids = s.exec(select(Agent.id).where(Agent.room_id == room_id)).all()
-        s.exec(delete(AgentBox).where(AgentBox.agent_id.in_(agent_ids)))
-        s.exec(delete(AgentMcp).where(AgentMcp.agent_id.in_(agent_ids)))
+    in_room = select(Agent.id).where(Agent.room_id == room_id).scalar_subquery()
+    with writer() as s:
+        s.exec(delete(AgentBox).where(AgentBox.agent_id.in_(in_room)).execution_options(synchronize_session=False))
+        s.exec(delete(AgentMcp).where(AgentMcp.agent_id.in_(in_room)).execution_options(synchronize_session=False))
         for model in (Message, Task, Approval, Agent):
-            s.exec(delete(model).where(model.room_id == room_id))
-        s.delete(s.get(Room, room_id))
-        s.commit()
+            s.exec(delete(model).where(model.room_id == room_id).execution_options(synchronize_session=False))
+        s.exec(delete(Room).where(Room.id == room_id).execution_options(synchronize_session=False))
     forget_user(user)  # it may have been the user's first room
     return {"ok": True}
 
@@ -284,7 +286,7 @@ def create_agent(data: AgentIn, user: str = Depends(current_user)):
     if not data.name:
         raise HTTPException(422, "name is required")
     agent = Agent(user_id=user, room_id=room_of(data.room_id, user).id, name=data.name)
-    _apply(agent, data, user)
+    _apply(agent, data, user, new=True)
     return agent
 
 
@@ -300,21 +302,18 @@ def delete_agent(agent_id: str, user: str = Depends(current_user)):
     agent = owned(Agent, agent_id, user)
     if agent.is_orchestrator:
         raise HTTPException(422, "the orchestrator cannot be deleted")
-    with session() as s:
-        for child in s.exec(select(Agent).where(Agent.parent_id == agent_id)).all():
-            child.parent_id = agent.parent_id
-            s.add(child)
-        s.exec(delete(AgentBox).where(AgentBox.agent_id == agent_id))
-        s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent_id))
-        s.delete(s.get(Agent, agent_id))
-        s.commit()
+    with writer() as s:
+        s.exec(update(Agent).where(Agent.parent_id == agent_id).values(parent_id=agent.parent_id).execution_options(synchronize_session=False))  # its reports move up
+        s.exec(delete(AgentBox).where(AgentBox.agent_id == agent_id).execution_options(synchronize_session=False))
+        s.exec(delete(AgentMcp).where(AgentMcp.agent_id == agent_id).execution_options(synchronize_session=False))
+        s.exec(delete(Agent).where(Agent.id == agent_id).execution_options(synchronize_session=False))
     return {"ok": True}
 
 
 @app.post("/api/boxes")
 def create_box(data: BoxIn, user: str = Depends(current_user)):
     box = Box(user_id=user, name=data.name, description=data.description)
-    with session() as s:
+    with quick() as s:
         s.add(box)
         s.commit()
     return box
@@ -323,14 +322,15 @@ def create_box(data: BoxIn, user: str = Depends(current_user)):
 @app.delete("/api/boxes/{box_id}")
 async def delete_box(box_id: str, user: str = Depends(current_user)):
     owned(Box, box_id, user)
-    with session() as s:
-        files = list(s.exec(select(Document.filename).where(Document.box_id == box_id)).all())
+    files = await _read(lambda s: list(s.exec(select(Document.filename).where(Document.box_id == box_id)).all()))
     await storage.delete_box(user, box_id, files)
-    with session() as s:
-        for model in (Chunk, Document, AgentBox):
-            s.exec(delete(model).where(model.box_id == box_id))
-        s.delete(s.get(Box, box_id))
-        s.commit()
+
+    def remove():
+        with writer() as s:
+            for model in (Chunk, Document, AgentBox):
+                s.exec(delete(model).where(model.box_id == box_id).execution_options(synchronize_session=False))
+            s.exec(delete(Box).where(Box.id == box_id).execution_options(synchronize_session=False))
+    await asyncio.to_thread(remove)
     return {"ok": True}
 
 

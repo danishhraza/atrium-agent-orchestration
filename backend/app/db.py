@@ -8,6 +8,7 @@ Schema changes go through Alembic (backend/migrations); see init_db().
 import os
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import JSON, Boolean, Column, Integer, LargeBinary, false
@@ -254,8 +255,30 @@ def session() -> Session:
 
 
 def reader() -> Session:
-    """A session for reads only (autocommit). Use session() for anything that writes."""
+    """A session without a transaction (autocommit): for reads, and for a write that is one statement.
+    It saves the BEGIN and COMMIT round trips a transaction costs."""
     return Session(_read_engine, expire_on_commit=False)
+
+
+quick = reader  # the name used where a single write happens
+
+
+@contextmanager
+def writer():
+    """A transaction for a change made of several statements, committed when the block ends.
+
+    On Postgres the statements are pipelined: queued and sent together, so the whole change costs
+    about one round trip instead of one per statement (plus BEGIN and COMMIT). Inside it use direct
+    insert / update / delete statements and new objects; avoid loading an object and then changing
+    it, because the ORM checks such updates row by row, which pipelining delays."""
+    with session() as s:
+        if _sqlite:
+            yield s
+            s.commit()
+            return
+        with s.connection().connection.driver_connection.pipeline():
+            yield s
+            s.commit()
 
 
 _known_users: dict[str, Room] = {}  # users whose account and first room exist, so we skip re-checking
@@ -290,13 +313,12 @@ def _ensure_user(user_id: str) -> Room:
 
 def create_room(user_id: str, name: str) -> Room:
     """A room always starts with its own orchestrator."""
-    with session() as s:
-        room = Room(user_id=user_id, name=name)
+    room = Room(user_id=user_id, name=name)
+    with writer() as s:
         s.add(room)
         s.add(Agent(user_id=user_id, room_id=room.id, name=settings.orchestrator_name, is_orchestrator=True,
                     tier="balanced", role="Orchestrator: routes requests to the right agent and reports back"))
-        s.commit()
-        return room
+    return room
 
 
 def orchestrator(room_id: str) -> Agent:

@@ -3,13 +3,15 @@
 Model access is bring-your-own-key: each user stores their own OpenRouter key (encrypted),
 so the server itself holds no provider credentials.
 """
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BACKEND_DIR / ".env")  # also exposes LANGFUSE_* to the Langfuse SDK
+if os.getenv("ATRIUM_SKIP_DOTENV") != "1":  # the test-suite must never pick up real keys (Langfuse, Sentry, Redis)
+    load_dotenv(BACKEND_DIR / ".env")  # also exposes LANGFUSE_* to the Langfuse SDK
 
 
 class Settings(BaseSettings):

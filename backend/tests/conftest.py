@@ -1,7 +1,11 @@
 import os
 import tempfile
 
-# Must run before `app` is imported: isolated database, dev auth, offline embeddings, no tracing.
+# Must run before `app` is imported: isolated database, dev auth, offline embeddings, no tracing,
+# and backend/.env is not read at all, so no real service (Langfuse, Sentry, Redis) is ever contacted.
+os.environ["ATRIUM_SKIP_DOTENV"] = "1"
+for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "ATRIUM_SENTRY_DSN", "ATRIUM_REDIS_URL", "ATRIUM_CLERK_PUBLISHABLE_KEY"):
+    os.environ.pop(name, None)
 os.environ["ATRIUM_DATA_DIR"] = tempfile.mkdtemp(prefix="atrium-test-")
 os.environ["ATRIUM_DEV_AUTH"] = "1"
 os.environ["ATRIUM_EMBEDDING_MODEL"] = "local"

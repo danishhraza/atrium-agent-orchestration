@@ -210,10 +210,18 @@ can follow the conversation. **New conversation** (in the chat header) drops a m
 after it are sent from then on. Earlier messages stay visible, dimmed, below a divider.
 
 **Database round trips.** A round trip to a hosted database costs as much as the distance to it
-(about 300 ms from Pakistan to Supabase, about 1 ms when the app runs in the same region). So the app
+(about 300 ms from another continent, about 1 ms when the app runs in the same region). So the app
 keeps them few: reads run without a transaction, connections are not pinged on every use, a known
 user is not re-checked on every request, and the page's 11 reads run in parallel. A page refresh costs
-about two round trips. Deploy the app in the same region as the database.
+about two round trips. Writes that need several statements (`db.writer()`) are sent in one psycopg
+pipeline, so a whole delete or agent save costs about one round trip plus the commit. Single-row
+writes (`db.quick()`) run in autocommit, with no BEGIN or COMMIT.
+
+The UI does not wait for any of this. Creating, renaming or deleting a room, box or agent changes the
+screen at once (`act()` in `App.tsx`), sends the request, and then reloads the room from the server;
+if the request fails the error is shown and the reload puts the true state back. Each room the user
+has viewed is cached, so switching back to it is instant and is refreshed in the background.
+Deploy the app in the same region as the database.
 
 ## Request lifecycle
 
